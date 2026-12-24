@@ -55,18 +55,14 @@ impl HeapBlock {
     /// Mark a byte range as initialized
     pub fn mark_initialized(&mut self, offset: usize, size: usize) {
         if offset + size <= self.size {
-            for i in offset..offset + size {
-                self.init_map[i] = true;
-            }
+            self.init_map[offset..offset + size].fill(true);
         }
     }
 
     /// Mark a byte range as uninitialized
     pub fn mark_uninitialized(&mut self, offset: usize, size: usize) {
         if offset + size <= self.size {
-            for i in offset..offset + size {
-                self.init_map[i] = false;
-            }
+            self.init_map[offset..offset + size].fill(false);
         }
     }
 
