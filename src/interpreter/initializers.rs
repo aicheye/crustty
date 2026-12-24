@@ -36,6 +36,7 @@ impl Interpreter {
                     location,
                 });
             }
+            self.check_conversion(init, &ty)?;
             let value = self.evaluate_expr(init)?;
             let value = self.coerce_value_to_type(value, &ty, location)?;
             return Ok((value, ty));
@@ -135,6 +136,7 @@ impl Interpreter {
         }
 
         *next += 1;
+        self.check_conversion(item, ty)?;
         let value = self.evaluate_expr(item)?;
         self.note_pointer_type(&value, ty);
         self.coerce_value_to_type(value, ty, *item.location())

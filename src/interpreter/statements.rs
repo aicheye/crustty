@@ -18,7 +18,8 @@
 //!
 //! - `break`, `continue`, `return`, and `goto` set `control_flow`, and each
 //!   enclosing construct either handles it or lets it propagate
-//! - `goto` can target any label in the same block or an enclosing one
+//! - `goto` can target any label in the function, including one in a nested
+//!   block; see `Interpreter::execute_statements`
 //! - Switch statements support fallthrough behavior matching C semantics
 
 use crate::interpreter::encoding::default_value;
@@ -93,28 +94,26 @@ impl Interpreter {
 
     /// Execute a statement list, resolving any `goto` whose label is in it.
     /// Other control flow is left in `self.control_flow` for the caller.
+    ///
+    /// A label inside a nested block is reached by executing the statement that
+    /// contains it while `control_flow` is still `Goto`. That statement skips
+    /// its condition and enters the block with the label.
     pub(crate) fn execute_statements(
         &mut self,
         stmts: &[AstNode],
     ) -> Result<(), RuntimeError> {
         let mut next = 0;
+        if !self.seek_label(stmts, &mut next)? {
+            return Ok(());
+        }
         while let Some(stmt) = stmts.get(next) {
             let needs_snapshot = self.execute_statement(stmt)?;
             next += 1;
 
-            if let ControlFlow::Goto(target) = &self.control_flow {
-                let label = stmts.iter().position(|s| {
-                    matches!(s, AstNode::Label { name, .. } if name == target)
-                });
-                match label {
-                    Some(index) => {
-                        next = index;
-                        self.control_flow = ControlFlow::Normal;
-                    }
-                    None => return Ok(()),
-                }
+            if !self.seek_label(stmts, &mut next)? {
+                return Ok(());
             }
-            if self.should_exit_block() {
+            if self.should_exit_block() && !self.is_seeking_label() {
                 return Ok(());
             }
             if needs_snapshot {
@@ -122,6 +121,73 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+
+    /// If a `goto` is active, move `next` to the statement with its label.
+    /// Returns false if the label is not in `stmts`.
+    fn seek_label(
+        &mut self,
+        stmts: &[AstNode],
+        next: &mut usize,
+    ) -> Result<bool, RuntimeError> {
+        let ControlFlow::Goto(target) = &self.control_flow else {
+            return Ok(true);
+        };
+        let Some(index) = stmts.iter().position(|s| contains_label(s, target))
+        else {
+            return Ok(false);
+        };
+        if matches!(stmts[index], AstNode::Label { .. }) {
+            self.control_flow = ControlFlow::Normal;
+        }
+        if index > *next {
+            self.declare_skipped(&stmts[*next..index])?;
+        }
+        *next = index;
+        Ok(true)
+    }
+
+    /// Declare the variables a `goto` jumped over. As in C, they exist but have
+    /// no value, unless they got one before a backward `goto`.
+    pub(crate) fn declare_skipped(
+        &mut self,
+        stmts: &[AstNode],
+    ) -> Result<(), RuntimeError> {
+        for stmt in stmts {
+            match stmt {
+                AstNode::VarDecl {
+                    name,
+                    var_type,
+                    location,
+                    ..
+                } if var_type.array_dims.first() != Some(&None) => {
+                    let frame = self.stack.current_frame();
+                    if !frame.is_some_and(|f| f.is_declared_in_scope(name)) {
+                        self.execute_var_decl(name, var_type, None, *location)?;
+                    }
+                }
+                AstNode::Declarations { decls, .. } => {
+                    self.declare_skipped(decls)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// True while a `goto` is looking for its label in the current statement.
+    pub(crate) fn is_seeking_label(&self) -> bool {
+        matches!(self.control_flow, ControlFlow::Goto(_))
+    }
+
+    /// True if the active `goto` has its label in `stmts`, at any depth.
+    pub(crate) fn has_goto_target(&self, stmts: &[AstNode]) -> bool {
+        match &self.control_flow {
+            ControlFlow::Goto(target) => {
+                stmts.iter().any(|stmt| contains_label(stmt, target))
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn execute_var_decl(
@@ -243,12 +309,15 @@ impl Interpreter {
         else_branch: Option<&[AstNode]>,
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
-        self.snapshot_at(location)?;
+        let takes_then = if self.is_seeking_label() {
+            self.has_goto_target(then_branch)
+        } else {
+            self.snapshot_at(location)?;
+            let cond_val = self.evaluate_expr(condition)?;
+            Self::value_to_bool(&cond_val, location)?
+        };
 
-        let cond_val = self.evaluate_expr(condition)?;
-        let cond_bool = Self::value_to_bool(&cond_val, location)?;
-
-        if cond_bool {
+        if takes_then {
             self.execute_branch(then_branch)?;
         } else if let Some(else_stmts) = else_branch {
             self.execute_branch(else_stmts)?;
@@ -308,7 +377,8 @@ impl Interpreter {
         }
 
         let mut arg_values = Vec::new();
-        for arg in args {
+        for (arg, param) in args.iter().zip(&func_def.params) {
+            self.check_conversion(arg, &param.param_type)?;
             arg_values.push(self.evaluate_expr(arg)?);
         }
 
@@ -365,5 +435,28 @@ impl Interpreter {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+/// True if `stmt` is the label `target` or has it in a nested block.
+fn contains_label(stmt: &AstNode, target: &str) -> bool {
+    let any = |stmts: &[AstNode]| {
+        stmts.iter().any(|stmt| contains_label(stmt, target))
+    };
+    match stmt {
+        AstNode::Label { name, .. } => name == target,
+        AstNode::Block { statements, .. } => any(statements),
+        AstNode::If {
+            then_branch,
+            else_branch,
+            ..
+        } => any(then_branch) || else_branch.as_deref().is_some_and(any),
+        AstNode::While { body, .. }
+        | AstNode::DoWhile { body, .. }
+        | AstNode::For { body, .. } => any(body),
+        AstNode::Switch { cases, .. } => {
+            cases.iter().any(|case| any(case.statements()))
+        }
+        _ => false,
     }
 }

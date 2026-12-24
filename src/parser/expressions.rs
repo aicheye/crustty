@@ -89,7 +89,7 @@ impl Parser {
     }
 
     /// Parse ternary: condition ? true_expr : false_expr
-    fn parse_ternary(&mut self) -> Result<AstNode, ParseError> {
+    pub(crate) fn parse_ternary(&mut self) -> Result<AstNode, ParseError> {
         let expr = self.parse_logical_or()?;
 
         if self.match_token(&Token::Question(self.current_location())) {
@@ -259,55 +259,23 @@ impl Parser {
 
     /// Parse cast: (Type*)expr
     fn parse_cast(&mut self) -> Result<AstNode, ParseError> {
-        // Check for cast: ( followed by type keyword
-        if self.check(&Token::LParen(self.current_location())) {
-            let saved_pos = self.position;
-
-            // Try parsing as cast
-            if self.try_parse_cast().is_ok() {
-                // Restore and actually parse it
-                self.position = saved_pos;
-                self.advance(); // consume '('
-                let target_type = self.parse_type()?;
-                self.expect_token(
-                    &Token::RParen(self.current_location()),
-                    "Expected ')' after cast type",
-                )?;
-                let loc = self.previous_location();
-                let expr = Box::new(self.parse_cast()?);
-
-                return Ok(AstNode::Cast {
-                    target_type,
-                    expr,
-                    location: loc,
-                });
-            } else {
-                self.position = saved_pos;
-            }
+        // `(` followed by a type can only be a cast
+        let is_cast = matches!(self.peek(), Token::LParen(_))
+            && self.peek_ahead(1).is_some_and(|t| self.starts_type(t));
+        if !is_cast {
+            return self.parse_unary();
         }
 
-        self.parse_unary()
-    }
-
-    /// Try to parse cast (used for lookahead)
-    fn try_parse_cast(&mut self) -> Result<(), ParseError> {
-        if !self.match_token(&Token::LParen(self.current_location())) {
-            return Err(ParseError {
-                message: "Not a cast".to_string(),
-                location: self.current_location(),
-            });
-        }
-
-        self.parse_type()?;
-
-        if !self.match_token(&Token::RParen(self.current_location())) {
-            return Err(ParseError {
-                message: "Not a cast".to_string(),
-                location: self.current_location(),
-            });
-        }
-
-        Ok(())
+        self.advance(); // consume '('
+        let target_type = self.parse_type()?;
+        self.expect_rparen("after cast type")?;
+        let location = self.previous_location();
+        let expr = Box::new(self.parse_cast()?);
+        Ok(AstNode::Cast {
+            target_type,
+            expr,
+            location,
+        })
     }
 
     /// Parse unary (! ~ - + & * ++ -- sizeof)
@@ -386,7 +354,7 @@ impl Parser {
         if self.match_token(&Token::Sizeof(loc)) {
             // sizeof(type)
             let saved_pos = self.position;
-            if self.match_token(&Token::LParen(loc)) && self.is_type_keyword() {
+            if self.match_token(&Token::LParen(loc)) && self.is_type_start() {
                 let target_type = self.parse_type()?;
                 self.expect_rparen("after sizeof type")?;
                 return Ok(AstNode::SizeofType {
@@ -536,6 +504,16 @@ impl Parser {
 
         // Identifier
         if let Token::Ident(name, loc) = self.peek_token() {
+            if let Some(value) = self.symbols.enum_constant(&name) {
+                self.advance();
+                return Ok(AstNode::IntLiteral(value, loc));
+            }
+            if self.symbols.typedef(&name).is_some() {
+                return Err(ParseError {
+                    message: format!("Expected a value, found type '{}'", name),
+                    location: loc,
+                });
+            }
             self.advance();
             return Ok(AstNode::Variable(name, loc));
         }

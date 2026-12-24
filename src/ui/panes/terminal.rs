@@ -1,5 +1,6 @@
 //! Terminal output pane rendering
 
+use super::utils::ScrollState;
 use crate::snapshot::{MockTerminal, TerminalLineKind};
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
@@ -10,16 +11,11 @@ use ratatui::{
     Frame,
 };
 
-/// Scroll state for the terminal pane
-pub struct TerminalScrollState {
-    pub offset: usize,
-}
-
 /// Data needed to render the terminal pane
 pub struct TerminalRenderData<'a> {
     pub terminal: &'a MockTerminal,
     pub is_focused: bool,
-    pub scroll_state: &'a mut TerminalScrollState,
+    pub scroll_state: &'a mut ScrollState,
     pub is_scanf_input: bool,
     pub input_buffer: &'a str,
 }
@@ -85,6 +81,7 @@ pub fn render_terminal_pane(
     };
 
     let total_items = all_items.len();
+    data.scroll_state.page = content_height;
 
     // Clamp scroll
     if total_items > content_height {

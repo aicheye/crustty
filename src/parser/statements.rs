@@ -21,6 +21,7 @@
 use crate::parser::ast::*;
 use crate::parser::lexer::Token;
 use crate::parser::parse::{ParseError, Parser};
+use crate::parser::symbols::Symbol;
 
 impl Parser {
     /// Parse block statements (inside braces, excluding the braces themselves)
@@ -60,11 +61,11 @@ impl Parser {
         }
 
         if self.match_token(&Token::For(loc)) {
-            return self.parse_for_statement();
+            return self.in_scope(Self::parse_for_statement);
         }
 
         if self.match_token(&Token::Switch(loc)) {
-            return self.parse_switch_statement();
+            return self.in_scope(Self::parse_switch_statement);
         }
 
         if self.match_token(&Token::Break(loc)) {
@@ -104,7 +105,7 @@ impl Parser {
         }
 
         if self.match_token(&Token::LBrace(loc)) {
-            let statements = self.parse_block_statements()?;
+            let statements = self.in_scope(Self::parse_block_statements)?;
             self.expect_token(
                 &Token::RBrace(self.current_location()),
                 "Expected '}' after block",
@@ -134,8 +135,17 @@ impl Parser {
             }
         }
 
+        // A typedef has nothing to execute
+        if self.match_token(&Token::Typedef(loc)) {
+            self.parse_typedef()?;
+            return Ok(AstNode::Block {
+                statements: Vec::new(),
+                location: loc,
+            });
+        }
+
         // Check for variable declaration (type followed by identifier)
-        if self.is_type_keyword() {
+        if self.is_type_start() {
             return self.parse_variable_declaration();
         }
 
@@ -258,7 +268,7 @@ impl Parser {
         let init = if self.check(&Token::Semicolon(self.current_location())) {
             self.advance();
             None
-        } else if self.is_type_keyword() {
+        } else if self.is_type_start() {
             // Variable declaration
             let decl = self.parse_variable_declaration()?;
             // Declaration includes semicolon, so don't expect another
@@ -394,7 +404,15 @@ impl Parser {
     pub(crate) fn parse_variable_declaration(
         &mut self,
     ) -> Result<AstNode, ParseError> {
+        let start = self.current_location();
         let base = self.parse_base_type()?;
+        // `struct Name { ... };` or `enum { ... };` without a variable
+        if self.match_token(&Token::Semicolon(start)) {
+            return Ok(AstNode::Block {
+                statements: Vec::new(),
+                location: start,
+            });
+        }
         let (var_type, name) = self.parse_declarator(&base)?;
         let location = self.previous_name_location;
         let mut decls = self.parse_declarators_rest(&base, var_type, name)?;
@@ -416,6 +434,7 @@ impl Parser {
         let mut decls = Vec::new();
         loop {
             let location = self.previous_name_location;
+            self.declare(&name, Symbol::Variable, location)?;
             let init = if self.match_token(&Token::Eq(location)) {
                 Some(Box::new(self.parse_initializer()?))
             } else {
@@ -461,7 +480,7 @@ impl Parser {
         &mut self,
     ) -> Result<Vec<AstNode>, ParseError> {
         if self.match_token(&Token::LBrace(self.current_location())) {
-            let statements = self.parse_block_statements()?;
+            let statements = self.in_scope(Self::parse_block_statements)?;
             self.expect_token(
                 &Token::RBrace(self.current_location()),
                 "Expected '}' after block",

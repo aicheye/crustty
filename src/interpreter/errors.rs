@@ -409,7 +409,7 @@ impl fmt::Display for RuntimeError {
             } => {
                 write!(
                     f,
-                    "Struct '{}' does not have field '{}' at line {}",
+                    "'{}' does not have field '{}' at line {}",
                     struct_name, field_name, location.line
                 )
             }
@@ -444,7 +444,7 @@ impl fmt::Display for RuntimeError {
             RuntimeError::InvalidMallocSize { size, location } => {
                 write!(
                     f,
-                    "Invalid malloc size: {} (must be positive) at line {}",
+                    "Invalid malloc size: {} (must not be negative) at line {}",
                     size, location.line
                 )
             }

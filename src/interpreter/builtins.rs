@@ -94,6 +94,9 @@ impl Interpreter {
         args: &[AstNode],
         location: SourceLocation,
     ) -> Option<BuiltinResult> {
+        if let Err(error) = self.check_builtin_args(name, args) {
+            return Some(Err(error));
+        }
         Some(match name {
             "printf" => self.builtin_printf(args, location),
             "scanf" => self.builtin_scanf(args, location),
@@ -126,6 +129,26 @@ impl Interpreter {
     }
 
     // ===== Argument helpers =====
+
+    /// Check the arguments of a built-in against its C prototype.
+    fn check_builtin_args(
+        &self,
+        name: &str,
+        args: &[AstNode],
+    ) -> Result<(), RuntimeError> {
+        let pointers = match name {
+            "strlen" | "puts" => &[BaseType::Char][..],
+            "strcpy" | "strcat" | "strcmp" => &[BaseType::Char, BaseType::Char],
+            "memcpy" => &[BaseType::Void, BaseType::Void],
+            "memset" | "free" => &[BaseType::Void],
+            _ => &[],
+        };
+        for (arg, base) in args.iter().zip(pointers) {
+            let target = Type::new(base.clone()).with_pointer();
+            self.check_conversion(arg, &target)?;
+        }
+        Ok(())
+    }
 
     fn evaluate_args<const N: usize>(
         &mut self,
@@ -427,11 +450,16 @@ impl Interpreter {
                 Some(arg)
             };
 
-            let token = self
-                .stdin_tokens
-                .get(self.stdin_token_index)
-                .cloned()
-                .ok_or(RuntimeError::ScanfNeedsInput { location })?;
+            let token = self.stdin_tokens.get(self.stdin_token_index);
+            let Some(token) = token.cloned() else {
+                if !self.stdin_closed {
+                    return Err(RuntimeError::ScanfNeedsInput { location });
+                }
+                if matched == 0 {
+                    matched = -1; // EOF
+                }
+                break;
+            };
             self.stdin_token_index += 1;
             let Some(arg) = arg else { continue };
 
@@ -628,7 +656,7 @@ impl Interpreter {
     ) -> BuiltinResult {
         let [size] = self.evaluate_args("malloc", args, location)?;
         let size = self.int_arg(&size, location)?;
-        if size <= 0 {
+        if size < 0 {
             return Err(RuntimeError::InvalidMallocSize { size, location });
         }
         self.allocate_heap(size as usize).map(Value::Pointer)
@@ -648,7 +676,7 @@ impl Interpreter {
                 location,
             }
         })?;
-        if count <= 0 || size <= 0 {
+        if count < 0 || size < 0 {
             return Err(RuntimeError::InvalidMallocSize {
                 size: count.min(size),
                 location,

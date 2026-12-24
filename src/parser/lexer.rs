@@ -1,15 +1,12 @@
 //! Lexer (tokenizer) for C source code
 //!
 //! Converts raw source text into a flat [`Token`] stream consumed by the parser.
-//! Object-like macros (`#define SIZE 10`) are expanded. `#include` and all other
-//! preprocessor directives are skipped.
+//! `#define` and `#undef` are applied (see `macros.rs`). `#include` and all
+//! other preprocessor directives are skipped.
 
 use super::ast::SourceLocation;
-use rustc_hash::FxHashMap;
+use super::macros::MacroTable;
 use std::fmt;
-
-/// Nesting limit for macros that refer to other macros.
-const MAX_MACRO_DEPTH: usize = 16;
 
 /// All token variants produced by the lexer.
 ///
@@ -31,6 +28,8 @@ pub enum Token {
     Void(SourceLocation),
     Struct(SourceLocation),
     Const(SourceLocation),
+    Enum(SourceLocation),
+    Typedef(SourceLocation),
     If(SourceLocation),
     Else(SourceLocation),
     While(SourceLocation),
@@ -127,6 +126,8 @@ impl Token {
             | Token::Void(loc)
             | Token::Struct(loc)
             | Token::Const(loc)
+            | Token::Enum(loc)
+            | Token::Typedef(loc)
             | Token::If(loc)
             | Token::Else(loc)
             | Token::While(loc)
@@ -210,6 +211,8 @@ impl fmt::Display for Token {
             Token::Void(_) => write!(f, "'void'"),
             Token::Struct(_) => write!(f, "'struct'"),
             Token::Const(_) => write!(f, "'const'"),
+            Token::Enum(_) => write!(f, "'enum'"),
+            Token::Typedef(_) => write!(f, "'typedef'"),
             Token::If(_) => write!(f, "'if'"),
             Token::Else(_) => write!(f, "'else'"),
             Token::While(_) => write!(f, "'while'"),
@@ -299,9 +302,7 @@ pub struct Lexer {
     position: usize,
     line: usize,
     column: usize,
-    /// Object-like macros: name -> replacement text
-    macros: FxHashMap<String, String>,
-    macro_depth: usize,
+    macros: MacroTable,
 }
 
 impl Lexer {
@@ -312,37 +313,52 @@ impl Lexer {
             position: 0,
             line: 1,
             column: 1,
-            macros: FxHashMap::default(),
-            macro_depth: 0,
+            macros: MacroTable::default(),
         }
     }
 
     /// Tokenize the entire input
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LexError> {
         let mut tokens = Vec::new();
+        // Tokens since the last directive, expanded once the next one is reached
+        let mut pending = Vec::new();
 
         loop {
             self.skip_whitespace_and_comments()?;
 
             if self.is_at_end() {
+                tokens.extend(self.macros.expand(pending)?);
                 tokens.push(Token::Eof(self.current_location()));
-                break;
+                return Ok(tokens);
             }
 
             if self.peek() == Some('#') {
+                tokens
+                    .extend(self.macros.expand(std::mem::take(&mut pending))?);
                 self.preprocessor_directive()?;
                 continue;
             }
 
-            match self.next_token()? {
-                Token::Ident(name, loc) if self.macros.contains_key(&name) => {
-                    tokens.extend(self.expand_macro(&name, loc)?);
-                }
-                token => tokens.push(token),
-            }
+            pending.push(self.next_token()?);
         }
+    }
 
-        Ok(tokens)
+    /// Tokenize `text` as if it appeared at `location`, without expanding macros.
+    pub(crate) fn raw_tokens(
+        text: &str,
+        location: SourceLocation,
+    ) -> Result<Vec<Token>, LexError> {
+        let mut lexer = Lexer::new(text);
+        lexer.line = location.line;
+        lexer.column = location.column;
+        let mut tokens = Vec::new();
+        loop {
+            lexer.skip_whitespace_and_comments()?;
+            if lexer.is_at_end() {
+                return Ok(tokens);
+            }
+            tokens.push(lexer.next_token()?);
+        }
     }
 
     /// Get next token
@@ -688,6 +704,8 @@ impl Lexer {
             "void" => Token::Void(loc),
             "struct" => Token::Struct(loc),
             "const" => Token::Const(loc),
+            "enum" => Token::Enum(loc),
+            "typedef" => Token::Typedef(loc),
             "if" => Token::If(loc),
             "else" => Token::Else(loc),
             "while" => Token::While(loc),
@@ -763,7 +781,7 @@ impl Lexer {
         })
     }
 
-    /// Record `#define NAME text`; skip every other directive.
+    /// Apply `#define` and `#undef`; skip every other directive.
     fn preprocessor_directive(&mut self) -> Result<(), LexError> {
         let loc = self.current_location();
         let mut line = String::new();
@@ -779,52 +797,17 @@ impl Lexer {
         }
 
         let directive = line[1..].trim_start();
-        let Some(definition) = directive
-            .strip_prefix("define")
-            .filter(|rest| rest.starts_with([' ', '\t']))
-        else {
-            return Ok(());
+        let argument = |keyword| {
+            directive
+                .strip_prefix(keyword)
+                .filter(|rest: &&str| rest.starts_with([' ', '\t']))
         };
-
-        let definition = definition.trim_start();
-        let name_len = definition
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(definition.len());
-        let (name, body) = definition.split_at(name_len);
-        if body.starts_with('(') {
-            return Err(LexError {
-                message: format!(
-                    "Function-like macro '{}' is not supported",
-                    name
-                ),
-                location: loc,
-            });
+        if let Some(definition) = argument("define") {
+            self.macros.define(definition, loc)?;
+        } else if let Some(name) = argument("undef") {
+            self.macros.undefine(name);
         }
-        self.macros.insert(name.to_string(), body.to_string());
         Ok(())
-    }
-
-    /// Tokenize a macro's replacement text as if it appeared at `loc`.
-    fn expand_macro(
-        &self,
-        name: &str,
-        loc: SourceLocation,
-    ) -> Result<Vec<Token>, LexError> {
-        if self.macro_depth >= MAX_MACRO_DEPTH {
-            return Err(LexError {
-                message: format!("Macro '{}' is nested too deeply", name),
-                location: loc,
-            });
-        }
-
-        let mut lexer = Lexer::new(&self.macros[name]);
-        lexer.line = loc.line;
-        lexer.column = loc.column;
-        lexer.macros = self.macros.clone();
-        lexer.macro_depth = self.macro_depth + 1;
-        let mut tokens = lexer.tokenize()?;
-        tokens.pop(); // Eof
-        Ok(tokens)
     }
 
     /// Peek at current character without consuming

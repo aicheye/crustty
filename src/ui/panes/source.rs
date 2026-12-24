@@ -121,7 +121,7 @@ fn get_keyword_style(word: &str, is_function: bool) -> Style {
         }
         "struct" | "return" | "if" | "else" | "while" | "for" | "do"
         | "switch" | "case" | "default" | "break" | "continue" | "goto"
-        | "sizeof" => {
+        | "sizeof" | "typedef" | "enum" | "const" => {
             Style::default()
                 .fg(DEFAULT_THEME.keyword)
                 .add_modifier(Modifier::BOLD) // Keywords
@@ -140,7 +140,10 @@ fn get_keyword_style(word: &str, is_function: bool) -> Style {
 /// Scroll state for the source pane
 pub struct SourceScrollState {
     pub offset: usize,
+    /// Row of the pane to keep the current line on
     pub target_line_row: Option<usize>,
+    /// Rows that fit in the pane
+    pub page: usize,
 }
 
 /// Data required to render the source pane
@@ -177,6 +180,8 @@ pub fn render_source_pane(
 
     // Calculate visible range
     let visible_height = area.height.saturating_sub(2).max(1) as usize; // Account for borders (2), min 1
+
+    data.scroll_state.page = visible_height;
 
     // Initialize target_line_row to center if not set
     if data.scroll_state.target_line_row.is_none() {

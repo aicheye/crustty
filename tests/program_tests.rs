@@ -67,7 +67,7 @@ fn programs_match_gcc() {
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(count >= 31, "only {count} programs found");
+    assert!(count >= 37, "only {count} programs found");
 }
 
 macro_rules! error_tests {
@@ -108,6 +108,40 @@ error_tests! {
         => RuntimeError::InvalidFree { .. },
     huge_array: "int main() { int a[2000000000]; }"
         => RuntimeError::UnsupportedOperation { .. },
+    pointer_type_mismatch: "int main() { char c = 'a'; int *p = &c; return *p; }"
+        => RuntimeError::TypeError { .. },
+    int_as_pointer: "int main() { int zero = 0; int *p; p = zero; return 0; }"
+        => RuntimeError::TypeError { .. },
+    pointer_depth_mismatch: "int main() { int x = 1; int **p; p = &x; return 0; }"
+        => RuntimeError::TypeError { .. },
+    argument_type_mismatch: "int f(int *p) { return 0; } int main() { char c; return f(&c); }"
+        => RuntimeError::TypeError { .. },
+    builtin_argument_type_mismatch: "int main() { int a[2] = {1, 0}; return strlen(a); }"
+        => RuntimeError::TypeError { .. },
+    returned_type_mismatch: "char c; int *f() { return &c; } int main() { f(); }"
+        => RuntimeError::TypeError { .. },
+    struct_type_mismatch: "struct A { int x; }; struct B { int x; };
+        int main() { struct A a = {1}; struct B b; b = a; return 0; }"
+        => RuntimeError::TypeError { .. },
+    struct_argument_mismatch: "struct A { int x; }; struct B { int x; };
+        int f(struct A a) { return a.x; } int main() { struct B b = {1}; return f(b); }"
+        => RuntimeError::TypeError { .. },
+    goto_skips_an_initializer: "int main() { goto end; int x = 1; end: return x; }"
+        => RuntimeError::UninitializedRead { .. },
+    goto_without_a_label: "int main() { while (1) { goto nowhere; } }"
+        => RuntimeError::UndefinedVariable { .. },
+    macro_named_like_itself: "#define A A\nint main() { return A; }"
+        => RuntimeError::UndefinedVariable { .. },
+    zero_size_block_has_no_bytes: "int main() { char *p = malloc(0); *p = 1; }"
+        => RuntimeError::InvalidMemoryOperation { .. },
+    zero_size_block_has_no_elements: "int main() { int *p = calloc(0, 4); return p[0]; }"
+        => RuntimeError::InvalidMemoryOperation { .. },
+    zero_size_block_double_free: "int main() { int *p = malloc(0); free(p); free(p); }"
+        => RuntimeError::DoubleFree { .. },
+    negative_malloc: "int main() { int *p = malloc(-1); }"
+        => RuntimeError::InvalidMallocSize { size: -1, .. },
+    infinite_goto_stops: "int main() { again: if (1) { goto again; } }"
+        => RuntimeError::SnapshotLimitExceeded { .. },
     infinite_loop_stops: "int main() { while (1) { } }"
         => RuntimeError::SnapshotLimitExceeded { .. },
 }
@@ -127,8 +161,15 @@ fn invalid_programs_are_parse_errors() {
     for source in [
         "int main() { int a[-1]; }",
         "int main() { int x = 1.5; }",
-        "#define SQ(x) ((x) * (x))\nint main() { }",
-        "#define A A\nint main() { return A; }",
+        "#define SQ(x) ((x) * (x))\nint main() { return SQ(1, 2); }",
+        "enum E { A, B = A / 0 }; int main() { }",
+        "enum E { A, A }; int main() { }",
+        "int main() { enum E e; }",
+        "struct P { int x; }; struct P { int y; }; int main() { }",
+        "struct P { int x; } int main() { }",
+        "typedef int T; int main() { return T; }",
+        "typedef int Row[3]; int main() { Row *p; }",
+        "int main() { { typedef int T; } T x; }",
         "int main() { if (1",
         "struct P { int x",
     ] {
@@ -209,4 +250,54 @@ fn stepping_back_restores_shared_memory() {
         assert_eq!(byte(&interpreter), *state);
     }
     assert!(seen.contains(&Some((true, 1))) && seen.contains(&Some((true, 2))));
+}
+
+#[test]
+fn default_example_runs_to_the_end_without_leaks() {
+    let source = include_str!("../examples/default.c");
+    let mut interpreter = load(source);
+    interpreter.run().unwrap();
+    assert_eq!(interpreter.unfreed_blocks(), []);
+    assert_eq!(
+        output(&interpreter),
+        "a is 10\na is 10\nshould run\nTest complete!\nFactorial of 5: 120\n\
+         List sum: 6\nDistance squared: 25\n"
+    );
+
+    // Every step can be reached again backward
+    let steps = interpreter.total_snapshots();
+    interpreter.jump_to_end();
+    for _ in 1..steps {
+        interpreter.step_backward().unwrap();
+    }
+    assert!(interpreter.step_backward().is_err());
+}
+
+#[test]
+fn unfreed_blocks_are_counted_without_string_literals() {
+    let mut interpreter = load(
+        "int main() { char *s = \"text\"; int *a = malloc(8); int *b = malloc(4);
+         free(a); return 0; }",
+    );
+    interpreter.run().unwrap();
+    let sizes = interpreter
+        .unfreed_blocks()
+        .into_iter()
+        .map(|(_, size)| size);
+    assert_eq!(sizes.collect::<Vec<_>>(), [4]);
+}
+
+#[test]
+fn scanf_returns_eof_when_the_input_is_closed() {
+    let mut interpreter = load(
+        "int main() { int n; int sum = 0;
+         while (scanf(\"%d\", &n) == 1) { sum += n; }
+         printf(\"%d %d\", sum, scanf(\"%d\", &n)); return 0; }",
+    );
+    interpreter.close_input();
+    interpreter
+        .rerun_with_input("1 2\n3\n".to_string())
+        .unwrap();
+    assert!(!interpreter.is_paused_at_scanf());
+    assert_eq!(output(&interpreter), "6 -1");
 }

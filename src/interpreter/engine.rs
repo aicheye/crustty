@@ -23,7 +23,7 @@
 use crate::interpreter::constants::{GLOBALS_FRAME, STACK_ADDRESS_START};
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::{
-    heap::Heap,
+    heap::{BlockState, Heap},
     stack::{LocalVar, Stack},
     value::Value,
 };
@@ -109,6 +109,9 @@ pub struct Interpreter {
     /// Index of the next stdin token to consume during execution (reset to 0 on rerun)
     pub(crate) stdin_token_index: usize,
 
+    /// Whether `scanf` returns EOF instead of pausing when the input runs out
+    pub(crate) stdin_closed: bool,
+
     /// Whether execution is currently paused at a scanf waiting for user input
     pub(crate) paused_at_scanf: bool,
 
@@ -182,6 +185,7 @@ impl Interpreter {
             last_runtime_error: None,
             stdin_tokens: Vec::new(),
             stdin_token_index: 0,
+            stdin_closed: false,
             paused_at_scanf: false,
             execution_finished: false,
             snapshot_memory_limit,
@@ -276,22 +280,56 @@ impl Interpreter {
         input: String,
     ) -> Result<(), RuntimeError> {
         let position_before = self.history_position;
-        let new_tokens: Vec<String> =
-            input.split_whitespace().map(|s| s.to_string()).collect();
-        self.stdin_tokens.extend(new_tokens);
-        self.reset_for_rerun();
         // An error is kept in `last_runtime_error` and reported when the user
         // steps to it
-        let _ = self.run();
+        let _ = self.rerun_with_input(input);
         // Navigate to the post-scanf snapshot.  position_before is the index of
         // the "at-scanf" snapshot (taken just before pausing); after rerun that
         // same index holds the completed-scanf state.
-        let target =
-            position_before.min(self.snapshot_manager.len().saturating_sub(1));
-        if let Some(snapshot) = self.snapshot_manager.get(target).cloned() {
-            self.restore_snapshot(&snapshot);
-        }
+        self.jump_to(position_before);
         Ok(())
+    }
+
+    /// Add input and run the program again from the start.
+    pub fn rerun_with_input(
+        &mut self,
+        input: String,
+    ) -> Result<(), RuntimeError> {
+        let tokens = input.split_whitespace().map(str::to_string);
+        self.stdin_tokens.extend(tokens);
+        self.reset_for_rerun();
+        self.run()
+    }
+
+    /// Let `scanf` return EOF, as a real program does at the end of its input.
+    /// Without this it pauses to ask for more.
+    pub fn close_input(&mut self) {
+        self.stdin_closed = true;
+    }
+
+    /// All input given so far.
+    pub fn input(&self) -> String {
+        self.stdin_tokens.join(" ")
+    }
+
+    /// Heap blocks the program has not freed, as `(address, size)`. String
+    /// literals are left out because a program cannot free them.
+    pub fn unfreed_blocks(&self) -> Vec<(u64, usize)> {
+        self.heap
+            .allocations()
+            .iter()
+            .filter(|(addr, block)| {
+                block.state == BlockState::Allocated
+                    && !self.literal_addresses.contains(addr)
+            })
+            .map(|(addr, block)| (*addr, block.size))
+            .collect()
+    }
+
+    /// The heap one step before the current one.
+    pub fn previous_heap(&self) -> Option<&Heap> {
+        let previous = self.history_position.checked_sub(1)?;
+        Some(&self.snapshot_manager.get(previous)?.heap)
     }
 
     /// Returns true if execution is paused waiting for scanf input.
@@ -681,8 +719,14 @@ impl Interpreter {
 
     /// Jump to the last snapshot
     pub fn jump_to_end(&mut self) {
+        self.jump_to(usize::MAX);
+    }
+
+    /// Jump to a snapshot by index, or to the last one if there are fewer
+    pub fn jump_to(&mut self, step: usize) {
         let last = self.snapshot_manager.len().saturating_sub(1);
-        if let Some(snapshot) = self.snapshot_manager.get(last).cloned() {
+        let snapshot = self.snapshot_manager.get(step.min(last)).cloned();
+        if let Some(snapshot) = snapshot {
             self.restore_snapshot(&snapshot);
         }
     }

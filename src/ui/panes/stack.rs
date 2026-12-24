@@ -19,29 +19,27 @@
 //! - Nested structures and arrays with indentation
 
 use super::utils::{
-    format_type_annotation, format_value_styled, render_array_elements,
-    render_struct_fields, RenderCtx, MAX_ROWS,
+    add_value, aligned_line, format_value_styled, render_rows, Entry, Label,
+    RenderCtx, Rows, ScrollState,
 };
 use crate::interpreter::constants::GLOBALS_FRAME;
-use crate::memory::{stack::Stack, value::Value};
+use crate::interpreter::engine::FunctionDef;
+use crate::memory::{
+    stack::{InitState, LocalVar, Stack},
+    value::Value,
+};
 use crate::parser::ast::StructDef;
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem},
+    widgets::ListItem,
     Frame,
 };
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::Arc;
-
-/// Scroll state for the stack pane
-pub struct StackScrollState {
-    pub offset: usize,
-    pub prev_item_count: usize,
-}
 
 /// Data needed to render the stack pane
 pub struct StackRenderData<'a, S: BuildHasher, T: BuildHasher> {
@@ -49,11 +47,10 @@ pub struct StackRenderData<'a, S: BuildHasher, T: BuildHasher> {
     pub struct_defs: &'a HashMap<String, StructDef, S>,
     pub source_code: &'a str,
     pub return_value: Option<&'a Value>,
-    pub function_defs:
-        &'a HashMap<String, Arc<crate::interpreter::engine::FunctionDef>, T>,
+    pub function_defs: &'a HashMap<String, Arc<FunctionDef>, T>,
     pub error_address: Option<u64>,
     pub is_focused: bool,
-    pub scroll_state: &'a mut StackScrollState,
+    pub scroll_state: &'a mut ScrollState,
 }
 
 /// Render the stack pane
@@ -62,514 +59,177 @@ pub fn render_stack_pane<S: BuildHasher, T: BuildHasher>(
     area: Rect,
     data: StackRenderData<S, T>,
 ) {
-    let border_style = if data.is_focused {
-        Style::default()
-            .fg(DEFAULT_THEME.border_focused)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(DEFAULT_THEME.border_normal)
+    let width = area.width.saturating_sub(2) as usize; // borders
+    let ctx = RenderCtx {
+        struct_defs: data.struct_defs,
+        content_width: width,
+        error_address: data.error_address,
     };
-
-    let block = Block::default()
-        .title(" Call Stack ")
-        .borders(Borders::ALL)
-        .border_style(border_style);
-
     let frames = data.stack.frames();
-    let mut all_items = Vec::new();
 
-    // Calculate available width for text wrapping (account for borders)
-    let content_width = area.width.saturating_sub(2) as usize; // borders only
-
-    if frames.is_empty() {
-        all_items.push(
-            ListItem::new("(empty)")
-                .style(Style::default().fg(DEFAULT_THEME.comment)),
-        );
-    } else {
-        for (depth, stack_frame) in frames.iter().enumerate() {
-            // Create emphasized frame header with box-drawing characters
-            let frame_header = Line::from(vec![
-                Span::styled(
-                    "▸ ",
-                    Style::default().fg(DEFAULT_THEME.secondary),
-                ),
-                Span::styled(
-                    format!("Frame {} ", depth),
-                    Style::default().fg(DEFAULT_THEME.comment),
-                ),
-                Span::styled("│ ", Style::default().fg(DEFAULT_THEME.comment)),
-                Span::styled(
-                    if stack_frame.function_name == GLOBALS_FRAME {
-                        "globals".to_string()
-                    } else {
-                        format!("{}()", stack_frame.function_name)
-                    },
-                    Style::default()
-                        .fg(DEFAULT_THEME.function)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]);
-
-            all_items.push(ListItem::new(frame_header));
-
-            // Show the complete call chain from main to this frame
-            // Collect all call sites from frame 1 up to current frame
-            for caller_depth in 1..=depth {
-                if let Some(loc) = &frames[caller_depth].return_location {
-                    // Get the line content from source code
-                    let line_content = data
-                        .source_code
-                        .lines()
-                        .nth(loc.line.saturating_sub(1))
-                        .unwrap_or("???");
-                    let trimmed = line_content.trim();
-
-                    // Get caller function name and frame number
-                    let caller_name = &frames[caller_depth - 1].function_name;
-                    let frame_num = caller_depth - 1;
-
-                    // Format: ↪ [N] function() → call_site
-                    let caller_info =
-                        format!("  ↪ [{}] {}() → ", frame_num, caller_name);
-
-                    // Wrap the call site text if it's too long
-                    if caller_info.len() + trimmed.len() <= content_width {
-                        // Fits on one line
-                        let location_line = Line::from(vec![
-                            Span::styled(
-                                "  ↪ ",
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                            Span::styled(
-                                format!("[{}] ", frame_num),
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                            Span::styled(
-                                format!("{}()", caller_name),
-                                Style::default()
-                                    .fg(DEFAULT_THEME.muted_function),
-                            ),
-                            Span::styled(
-                                " → ",
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                            Span::styled(
-                                trimmed.to_string(),
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                        ]);
-                        all_items.push(ListItem::new(location_line));
-                    } else {
-                        // Need to wrap - first line has the caller info
-                        let call_site_indent = 4; // Indent for continuation lines
-                        let first_line_chars =
-                            content_width.saturating_sub(caller_info.len());
-                        let (first_part, rest) =
-                            split_at_char_boundary(trimmed, first_line_chars);
-
-                        let first_line = Line::from(vec![
-                            Span::styled(
-                                "  ↪ ",
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                            Span::styled(
-                                format!("[{}] ", frame_num),
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                            Span::styled(
-                                format!("{}()", caller_name),
-                                Style::default()
-                                    .fg(DEFAULT_THEME.muted_function),
-                            ),
-                            Span::styled(
-                                " → ",
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                            Span::styled(
-                                first_part.to_string(),
-                                Style::default().fg(DEFAULT_THEME.comment),
-                            ),
-                        ]);
-                        all_items.push(ListItem::new(first_line));
-
-                        // Wrap remaining text
-                        let mut remaining = rest;
-                        while !remaining.is_empty() {
-                            let wrap_width =
-                                content_width.saturating_sub(call_site_indent);
-                            let (part, next_rest) =
-                                split_at_char_boundary(remaining, wrap_width);
-                            let continuation = Line::from(vec![
-                                Span::raw("    "), // Indent continuation lines
-                                Span::styled(
-                                    part.to_string(),
-                                    Style::default().fg(DEFAULT_THEME.comment),
-                                ),
-                            ]);
-                            all_items.push(ListItem::new(continuation));
-                            remaining = next_rest;
-                        }
-                    }
-                }
+    // The call that created each frame, wrapped to the pane
+    let source: Vec<&str> = data.source_code.lines().collect();
+    let calls: Vec<Vec<Line>> = frames
+        .iter()
+        .enumerate()
+        .map(|(depth, frame)| match (&frame.return_location, depth) {
+            (Some(location), 1..) => {
+                let line = location.line.saturating_sub(1);
+                let text = source.get(line).map_or("???", |line| line.trim());
+                let caller = &frames[depth - 1].function_name;
+                call_lines(depth - 1, caller, text, width)
             }
-
-            // Display return value if present (only for top frame - the currently executing function)
-            if depth == frames.len() - 1 {
-                if let Some(ret_val) = data.return_value {
-                    let val_spans =
-                        format_value_styled(ret_val, data.struct_defs, 0);
-
-                    // Get return type from function definition
-                    let return_type_str = data
-                        .function_defs
-                        .get(&stack_frame.function_name)
-                        .map(|func_def| {
-                            format_type_annotation(
-                                &func_def.return_type,
-                                data.struct_defs,
-                            )
-                        })
-                        .unwrap_or_else(|| "?".to_string());
-
-                    // Calculate widths for alignment
-                    let val_width: usize =
-                        val_spans.iter().map(|s| s.content.len()).sum();
-                    // "     ↖ " (7) + "return " (7) + ": " (2) = 16
-                    let left_width = 16 + val_width;
-                    let right_width = return_type_str.len();
-                    let padding =
-                        content_width.saturating_sub(left_width + right_width);
-
-                    let mut spans = vec![
-                        Span::styled(
-                            "     ↖ ",
-                            Style::default()
-                                .fg(DEFAULT_THEME.return_value)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            "return ",
-                            Style::default()
-                                .fg(DEFAULT_THEME.return_value)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            ": ",
-                            Style::default().fg(DEFAULT_THEME.return_value),
-                        ),
-                    ];
-
-                    spans.extend(val_spans.into_iter().map(|span| {
-                        Span::styled(
-                            span.content.to_string(),
-                            span.style.fg(DEFAULT_THEME.return_value),
-                        )
-                    }));
-
-                    spans.push(Span::raw(" ".repeat(padding)));
-
-                    spans.push(Span::styled(
-                        return_type_str,
-                        Style::default().fg(DEFAULT_THEME.type_name),
-                    ));
-
-                    let line = Line::from(spans);
-                    all_items.push(ListItem::new(line));
-                }
-            }
-
-            // Local variables
-            // Iterate in declaration order (insertion_order)
-            for var_name in &stack_frame.insertion_order {
-                if let Some(local_var) = stack_frame.locals.get(var_name) {
-                    let init_state = match &local_var.init_state {
-                        crate::memory::stack::InitState::Initialized => None,
-                        crate::memory::stack::InitState::Uninitialized => Some(" [uninit]"),
-                        crate::memory::stack::InitState::PartiallyInitialized(_) => {
-                            Some(" [partial]")
-                        }
-                    };
-
-                    // Format the address
-                    let addr_style =
-                        if Some(local_var.address) == data.error_address {
-                            Style::default()
-                                .fg(DEFAULT_THEME.error)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(DEFAULT_THEME.comment)
-                        };
-
-                    let addr_span = Span::styled(
-                        format!("0x{:08x} ", local_var.address),
-                        addr_style,
-                    );
-
-                    // Show structs with fields on separate lines
-                    match &local_var.value {
-                        Value::Array(elements) => {
-                            // Treat arrays similarly to structs - show each index with address
-                            let init_span = if let Some(s) = init_state {
-                                Span::styled(
-                                    s,
-                                    Style::default().fg(DEFAULT_THEME.error),
-                                )
-                            } else {
-                                Span::raw("")
-                            };
-
-                            // Get the array type name
-                            let type_str = format_type_annotation(
-                                &local_var.var_type,
-                                data.struct_defs,
-                            );
-
-                            // Align type to right
-                            let type_width = type_str.len();
-                            let init_len = if let Some(s) = init_state {
-                                s.len()
-                            } else {
-                                0
-                            };
-                            // addr(11) + " " + name + " " + ": " + init = 15 + name + init
-                            let left_width = 15 + var_name.len() + init_len;
-                            let padding = content_width
-                                .saturating_sub(left_width + type_width);
-
-                            let header = Line::from(vec![
-                                addr_span,
-                                Span::styled(
-                                    format!(" {} ", var_name),
-                                    Style::default().fg(DEFAULT_THEME.fg),
-                                ),
-                                Span::styled(
-                                    ": ",
-                                    Style::default().fg(DEFAULT_THEME.fg),
-                                ),
-                                init_span,
-                                Span::raw(" ".repeat(padding)),
-                                Span::styled(
-                                    type_str,
-                                    Style::default()
-                                        .fg(DEFAULT_THEME.type_name),
-                                ),
-                            ]);
-
-                            all_items.push(ListItem::new(header));
-
-                            // Render array elements with addresses
-                            let ctx = RenderCtx {
-                                struct_defs: data.struct_defs,
-                                content_width,
-                                row_limit: all_items.len() + MAX_ROWS,
-                            };
-                            // Render array elements with addresses
-                            render_array_elements(
-                                &mut all_items,
-                                elements,
-                                &local_var.var_type,
-                                local_var.address,
-                                1, // indent level
-                                &ctx,
-                            );
-                        }
-                        Value::Struct(fields) => {
-                            let init_span = if let Some(s) = init_state {
-                                Span::styled(
-                                    s,
-                                    Style::default().fg(DEFAULT_THEME.error),
-                                )
-                            } else {
-                                Span::raw("")
-                            };
-
-                            // Get the struct type name
-                            let type_str = format_type_annotation(
-                                &local_var.var_type,
-                                data.struct_defs,
-                            );
-
-                            // Align type to right
-                            let type_width = type_str.len();
-                            let init_len = if let Some(s) = init_state {
-                                s.len()
-                            } else {
-                                0
-                            };
-                            // addr(11) + " " + name + " " + ": " + init = 15 + name + init
-                            let left_width = 15 + var_name.len() + init_len;
-                            let padding = content_width
-                                .saturating_sub(left_width + type_width);
-
-                            let header = Line::from(vec![
-                                addr_span,
-                                Span::styled(
-                                    format!(" {} ", var_name),
-                                    Style::default().fg(DEFAULT_THEME.fg),
-                                ),
-                                Span::styled(
-                                    ": ",
-                                    Style::default().fg(DEFAULT_THEME.fg),
-                                ),
-                                init_span,
-                                Span::raw(" ".repeat(padding)),
-                                Span::styled(
-                                    type_str,
-                                    Style::default()
-                                        .fg(DEFAULT_THEME.type_name),
-                                ),
-                            ]);
-
-                            all_items.push(ListItem::new(header));
-
-                            // Render struct fields recursively
-                            let ctx = RenderCtx {
-                                struct_defs: data.struct_defs,
-                                content_width,
-                                row_limit: all_items.len() + MAX_ROWS,
-                            };
-                            // Render struct fields recursively
-                            render_struct_fields(
-                                &mut all_items,
-                                fields,
-                                &local_var.var_type,
-                                local_var.address,
-                                1, // indent level
-                                &ctx,
-                            );
-                        }
-                        _ => {
-                            let val_spans = format_value_styled(
-                                &local_var.value,
-                                data.struct_defs,
-                                0,
-                            );
-
-                            // Only add init_span if the value isn't already displaying its uninitialized state
-                            let init_span = if matches!(
-                                local_var.value,
-                                Value::Uninitialized
-                            ) {
-                                // Value::Uninitialized already displays [uninit], don't duplicate
-                                Span::raw("")
-                            } else if let Some(s) = init_state {
-                                Span::styled(
-                                    s,
-                                    Style::default().fg(DEFAULT_THEME.error),
-                                )
-                            } else {
-                                Span::raw("")
-                            };
-
-                            // Add type annotation for non-struct variables
-                            let type_str = format_type_annotation(
-                                &local_var.var_type,
-                                data.struct_defs,
-                            );
-                            let type_width = if type_str.is_empty() {
-                                0
-                            } else {
-                                type_str.len()
-                            };
-
-                            // Width calculation for alignment
-                            let val_width: usize =
-                                val_spans.iter().map(|s| s.content.len()).sum();
-                            let init_content: &str = if matches!(
-                                local_var.value,
-                                Value::Uninitialized
-                            ) {
-                                ""
-                            } else {
-                                init_state.unwrap_or_default()
-                            };
-
-                            // addr(11) + name + " " + ": " + val + init = 14 + name + val + init
-                            let left_width = 14
-                                + var_name.len()
-                                + val_width
-                                + init_content.len();
-                            let padding = content_width
-                                .saturating_sub(left_width + type_width);
-
-                            let mut spans = vec![
-                                addr_span,
-                                Span::styled(
-                                    format!("{} ", var_name),
-                                    Style::default().fg(DEFAULT_THEME.fg),
-                                ),
-                                Span::styled(
-                                    ": ",
-                                    Style::default().fg(DEFAULT_THEME.fg),
-                                ),
-                            ];
-
-                            spans.extend(val_spans);
-                            spans.push(init_span);
-
-                            // Add type annotation aligned to right
-                            if !type_str.is_empty() {
-                                spans.push(Span::raw(" ".repeat(padding)));
-                                spans.push(Span::styled(
-                                    type_str,
-                                    Style::default()
-                                        .fg(DEFAULT_THEME.type_name),
-                                ));
-                            }
-
-                            let line = Line::from(spans);
-                            all_items.push(ListItem::new(line));
-                        }
-                    }
-                }
-            }
-
-            // Add spacing between frames
-            if depth < frames.len() - 1 {
-                let separator = Line::from(Span::styled(
-                    "",
-                    Style::default().fg(DEFAULT_THEME.comment),
-                ));
-                all_items.push(ListItem::new(separator));
-            }
-        }
-    }
-
-    // Calculate visible range for scrolling
-    let total_items = all_items.len();
-    let visible_height = area.height.saturating_sub(2).max(1) as usize; // Account for borders, min 1
-
-    // Smart auto-scroll: scroll to bottom only when content grows
-    if total_items > data.scroll_state.prev_item_count {
-        // Content grew (new frame/variable added), auto-scroll to bottom
-        if total_items > visible_height {
-            data.scroll_state.offset = total_items - visible_height;
-        } else {
-            data.scroll_state.offset = 0;
-        }
-    } else {
-        // Content same or shrank, respect user's scroll position (just clamp)
-        if total_items > visible_height {
-            let max_scroll = total_items - visible_height;
-            data.scroll_state.offset = data.scroll_state.offset.min(max_scroll);
-        } else {
-            data.scroll_state.offset = 0;
-        }
-    }
-
-    // Update previous item count for next render
-    data.scroll_state.prev_item_count = total_items;
-
-    // Take only visible items
-    let visible_items: Vec<ListItem> = all_items
-        .into_iter()
-        .skip(data.scroll_state.offset)
-        .take(visible_height)
+            _ => Vec::new(),
+        })
         .collect();
 
-    let list = List::new(visible_items).block(block);
-    frame.render_widget(list, area);
+    render_rows(
+        frame,
+        area,
+        "Call Stack",
+        data.is_focused,
+        data.scroll_state,
+        |rows| {
+            if frames.is_empty() {
+                rows.push(|| {
+                    ListItem::new("(empty)")
+                        .style(Style::default().fg(DEFAULT_THEME.comment))
+                });
+            }
+            for (depth, stack_frame) in frames.iter().enumerate() {
+                let name = &stack_frame.function_name;
+                if depth > 0 {
+                    rows.push(|| "");
+                }
+                rows.push(|| frame_header(depth, name));
+
+                // The complete call chain from main to this frame
+                for line in calls[..=depth].iter().flatten() {
+                    rows.push(|| line.clone());
+                }
+
+                if depth == frames.len() - 1 {
+                    if let Some(value) = data.return_value {
+                        let ty = data
+                            .function_defs
+                            .get(name)
+                            .map_or("?".to_string(), |function| {
+                                function.return_type.to_string()
+                            });
+                        rows.push(|| return_line(value, ty, &ctx));
+                    }
+                }
+
+                // In declaration order
+                for name in &stack_frame.insertion_order {
+                    if let Some(var) = stack_frame.locals.get(name) {
+                        add_variable(rows, name, var, &ctx);
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn add_variable<S: BuildHasher>(
+    rows: &mut Rows,
+    name: &str,
+    var: &LocalVar,
+    ctx: &RenderCtx<S>,
+) {
+    let note = match &var.init_state {
+        // The value already says so
+        _ if var.value == Value::Uninitialized => "",
+        InitState::Initialized => "",
+        InitState::Uninitialized => " [uninit]",
+        InitState::PartiallyInitialized(_) => " [partial]",
+    };
+    let entry = Entry {
+        label: Label::Variable(name),
+        address: var.address,
+        ty: &var.var_type,
+        note,
+        indent: 0,
+    };
+    add_value(rows, entry, &var.value, ctx);
+}
+
+fn frame_header(depth: usize, function: &str) -> Line<'static> {
+    let comment = Style::default().fg(DEFAULT_THEME.comment);
+    let name = if function == GLOBALS_FRAME {
+        "globals".to_string()
+    } else {
+        format!("{}()", function)
+    };
+    Line::from(vec![
+        Span::styled("▸ ", Style::default().fg(DEFAULT_THEME.secondary)),
+        Span::styled(format!("Frame {} ", depth), comment),
+        Span::styled("│ ", comment),
+        Span::styled(
+            name,
+            Style::default()
+                .fg(DEFAULT_THEME.function)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+/// `↪ [N] caller() → call`, wrapped to `width`.
+fn call_lines(
+    depth: usize,
+    caller: &str,
+    call: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    const INDENT: &str = "    ";
+    let comment = Style::default().fg(DEFAULT_THEME.comment);
+    let mut spans = vec![
+        Span::styled(format!("  ↪ [{}] ", depth), comment),
+        Span::styled(
+            format!("{}()", caller),
+            Style::default().fg(DEFAULT_THEME.muted_function),
+        ),
+        Span::styled(" → ", comment),
+    ];
+    let used: usize = spans.iter().map(Span::width).sum();
+    let (first, mut rest) =
+        split_at_char_boundary(call, width.saturating_sub(used));
+    spans.push(Span::styled(first.to_string(), comment));
+
+    let mut lines = vec![Line::from(spans)];
+    while !rest.is_empty() {
+        let (part, next) =
+            split_at_char_boundary(rest, width.saturating_sub(INDENT.len()));
+        lines.push(Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(part.to_string(), comment),
+        ]));
+        rest = next;
+    }
+    lines
+}
+
+fn return_line<S: BuildHasher>(
+    value: &Value,
+    type_name: String,
+    ctx: &RenderCtx<S>,
+) -> Line<'static> {
+    let style = Style::default().fg(DEFAULT_THEME.return_value);
+    let mut spans = vec![
+        Span::styled("     ↖ return ", style.add_modifier(Modifier::BOLD)),
+        Span::styled(": ", style),
+    ];
+    spans.extend(
+        format_value_styled(value, ctx.struct_defs, 0)
+            .into_iter()
+            .map(|span| {
+                let style = span.style.fg(DEFAULT_THEME.return_value);
+                Span::styled(span.content, style)
+            }),
+    );
+    let type_name =
+        Span::styled(type_name, Style::default().fg(DEFAULT_THEME.type_name));
+    aligned_line(spans, type_name, ctx.content_width)
 }
 
 /// Split a string at a character boundary, ensuring we don't cut in the middle of a char
