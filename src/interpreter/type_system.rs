@@ -8,7 +8,7 @@
 //!
 //! # Type Inference Rules
 //!
-//! - Literals have their natural type (int for numbers, char for characters)
+//! - Literals have their C type (int for numbers and characters, char[] for strings)
 //! - Variables are looked up in the current stack frame
 //! - Binary operations follow C's type promotion rules
 //! - Pointer dereference yields the pointed-to type
@@ -23,17 +23,17 @@ impl Interpreter {
     /// Infer the type of an expression
     /// This is needed for sizeof(expr) to work properly
     pub(crate) fn infer_expr_type(
-        &mut self,
+        &self,
         expr: &AstNode,
     ) -> Result<Type, RuntimeError> {
         match expr {
             AstNode::IntLiteral(_, _) => Ok(Type::new(BaseType::Int)),
 
-            AstNode::CharLiteral(_, _) => Ok(Type::new(BaseType::Char)),
+            // Character constants have type int in C
+            AstNode::CharLiteral(_, _) => Ok(Type::new(BaseType::Int)),
 
-            AstNode::StringLiteral(_, _) => {
-                // String literals have type char*
-                Ok(Type::new(BaseType::Char).with_pointer())
+            AstNode::StringLiteral(s, _) => {
+                Ok(Type::new(BaseType::Char).with_array(Some(s.len() + 1)))
             }
 
             AstNode::Null { .. } => {
@@ -43,7 +43,7 @@ impl Interpreter {
 
             AstNode::Variable(name, location) => {
                 // Look up variable type in current frame
-                let var = self.get_current_frame_var(name, *location)?;
+                let var = self.lookup_var(name, *location)?;
 
                 Ok(var.var_type.clone())
             }
@@ -57,18 +57,19 @@ impl Interpreter {
                 // Most binary ops return int, but pointer arithmetic returns pointer
                 match op {
                     BinOp::Add | BinOp::Sub => {
-                        // Check if either operand is a pointer
-                        let left_type = self.infer_expr_type(left)?;
-                        let right_type = self.infer_expr_type(right)?;
+                        let left_type = self.infer_expr_type(left)?.decay();
+                        let right_type = self.infer_expr_type(right)?.decay();
 
-                        if left_type.pointer_depth > 0 {
-                            Ok(left_type)
-                        } else if right_type.pointer_depth > 0 {
-                            Ok(right_type)
-                        } else {
-                            Ok(Type::new(BaseType::Int))
+                        match (left_type.is_pointer(), right_type.is_pointer())
+                        {
+                            // Pointer difference
+                            (true, true) => Ok(Type::new(BaseType::Int)),
+                            (true, false) => Ok(left_type),
+                            (false, true) => Ok(right_type),
+                            (false, false) => Ok(Type::new(BaseType::Int)),
                         }
                     }
+                    BinOp::Comma => Ok(self.infer_expr_type(right)?.decay()),
                     _ => Ok(Type::new(BaseType::Int)),
                 }
             }
@@ -82,23 +83,16 @@ impl Interpreter {
                     UnOp::Deref => {
                         // *ptr: if operand is T*, result is T
                         let operand_type = self.infer_expr_type(operand)?;
-                        if operand_type.pointer_depth == 0 {
-                            return Err(RuntimeError::TypeError {
+                        operand_type.pointee().ok_or_else(|| {
+                            RuntimeError::TypeError {
                                 expected: "pointer".to_string(),
-                                got: format!("{:?}", operand_type),
+                                got: operand_type.to_string(),
                                 location: *location,
-                            });
-                        }
-                        let mut result_type = operand_type;
-                        result_type.pointer_depth -= 1;
-                        Ok(result_type)
+                            }
+                        })
                     }
                     UnOp::AddrOf => {
-                        // &var: if operand is T, result is T*
-                        let operand_type = self.infer_expr_type(operand)?;
-                        let mut result_type = operand_type;
-                        result_type.pointer_depth += 1;
-                        Ok(result_type)
+                        Ok(self.infer_expr_type(operand)?.address_of())
                     }
                     UnOp::Neg | UnOp::BitNot => Ok(Type::new(BaseType::Int)),
                     UnOp::Not => Ok(Type::new(BaseType::Int)), // logical not returns int (0 or 1)
@@ -112,47 +106,52 @@ impl Interpreter {
                 }
             }
 
-            AstNode::TernaryOp { true_expr, .. } => {
-                // Ternary operator returns the type of the true branch (simplified)
-                // In real C, it's more complex with implicit conversions
-                self.infer_expr_type(true_expr)
+            AstNode::TernaryOp {
+                true_expr,
+                false_expr,
+                ..
+            } => {
+                // `c ? NULL : p` has the type of p
+                let true_type = self.infer_expr_type(true_expr)?.decay();
+                let is_void_pointer =
+                    true_type == Type::new(BaseType::Void).with_pointer();
+                if true_type.is_pointer() && !is_void_pointer {
+                    return Ok(true_type);
+                }
+                let false_type = self.infer_expr_type(false_expr)?.decay();
+                Ok(if false_type.is_pointer() {
+                    false_type
+                } else {
+                    true_type
+                })
+            }
+
+            AstNode::Assignment { lhs, .. }
+            | AstNode::CompoundAssignment { lhs, .. } => {
+                self.infer_expr_type(lhs)
             }
 
             AstNode::FunctionCall { name, location, .. } => {
-                // Look up function return type
-                let func_def =
-                    self.function_defs.get(name).ok_or_else(|| {
-                        RuntimeError::UndefinedFunction {
-                            name: name.clone(),
-                            location: *location,
-                        }
-                    })?;
-                Ok(func_def.return_type.clone())
+                if let Some(func_def) = self.function_defs.get(name) {
+                    return Ok(func_def.return_type.clone());
+                }
+                Self::builtin_return_type(name).ok_or_else(|| {
+                    RuntimeError::UndefinedFunction {
+                        name: name.clone(),
+                        location: *location,
+                    }
+                })
             }
 
             AstNode::ArrayAccess {
                 array, location, ..
             } => {
-                // arr[i]: if arr is T[], result is T
                 let array_type = self.infer_expr_type(array)?;
-
-                if !array_type.array_dims.is_empty() {
-                    // Array type - remove one dimension
-                    let mut result_type = array_type;
-                    result_type.array_dims.remove(0);
-                    Ok(result_type)
-                } else if array_type.pointer_depth > 0 {
-                    // Pointer type - dereference
-                    let mut result_type = array_type;
-                    result_type.pointer_depth -= 1;
-                    Ok(result_type)
-                } else {
-                    Err(RuntimeError::TypeError {
-                        expected: "array or pointer".to_string(),
-                        got: format!("{:?}", array_type),
-                        location: *location,
-                    })
-                }
+                array_type.pointee().ok_or_else(|| RuntimeError::TypeError {
+                    expected: "array or pointer".to_string(),
+                    got: array_type.to_string(),
+                    location: *location,
+                })
             }
 
             AstNode::MemberAccess {
@@ -160,23 +159,8 @@ impl Interpreter {
                 member,
                 location,
             } => {
-                // obj.field: get the field type from the struct definition
                 let object_type = self.infer_expr_type(object)?;
-
-                let struct_name = match &object_type.base {
-                    BaseType::Struct(name) => name,
-                    _ => {
-                        return Err(RuntimeError::TypeError {
-                            expected: "struct".to_string(),
-                            got: format!("{:?}", object_type),
-                            location: *location,
-                        });
-                    }
-                };
-
-                let field_type =
-                    self.get_field_type(struct_name, member, *location)?;
-                Ok(field_type)
+                Ok(self.field_info(&object_type, member, *location)?.1)
             }
 
             AstNode::PointerMemberAccess {
@@ -184,31 +168,15 @@ impl Interpreter {
                 member,
                 location,
             } => {
-                // ptr->field: dereference pointer then get field type
                 let pointer_type = self.infer_expr_type(object)?;
-
-                if pointer_type.pointer_depth == 0 {
-                    return Err(RuntimeError::TypeError {
-                        expected: "pointer".to_string(),
-                        got: format!("{:?}", pointer_type),
+                let struct_type = pointer_type.pointee().ok_or_else(|| {
+                    RuntimeError::TypeError {
+                        expected: "struct pointer".to_string(),
+                        got: pointer_type.to_string(),
                         location: *location,
-                    });
-                }
-
-                let struct_name = match &pointer_type.base {
-                    BaseType::Struct(name) => name,
-                    _ => {
-                        return Err(RuntimeError::TypeError {
-                            expected: "struct pointer".to_string(),
-                            got: format!("{:?}", pointer_type),
-                            location: *location,
-                        });
                     }
-                };
-
-                let field_type =
-                    self.get_field_type(struct_name, member, *location)?;
-                Ok(field_type)
+                })?;
+                Ok(self.field_info(&struct_type, member, *location)?.1)
             }
 
             AstNode::Cast { target_type, .. } => {
@@ -223,30 +191,80 @@ impl Interpreter {
 
             _ => Err(RuntimeError::UnsupportedOperation {
                 message: format!("Cannot infer type of expression: {:?}", expr),
-                location: SourceLocation::new(1, 1),
+                location: *expr.location(),
             }),
         }
     }
 
-    #[inline]
+    /// Implicit conversion of `value` to `target_type`, as in an assignment,
+    /// argument, initializer, or return.
     pub(crate) fn coerce_value_to_type(
         &self,
         value: Value,
         target_type: &Type,
-        _location: SourceLocation,
+        location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
-        if target_type.pointer_depth > 0 || !target_type.array_dims.is_empty() {
-            return Ok(value);
+        if target_type.is_pointer() {
+            match value {
+                Value::Pointer(0) | Value::Int(0) | Value::Char(0) => {
+                    return Ok(Value::Null);
+                }
+                Value::Pointer(_) | Value::Null => return Ok(value),
+                _ => {}
+            }
+        } else if target_type.is_array() || target_type.is_struct() {
+            if matches!(value, Value::Array(_) | Value::Struct(_)) {
+                return Ok(value);
+            }
+        } else {
+            match (&target_type.base, &value) {
+                (BaseType::Int, Value::Char(c)) => {
+                    return Ok(Value::Int(*c as i32));
+                }
+                (BaseType::Char, Value::Int(n)) => {
+                    return Ok(Value::Char(*n as i8));
+                }
+                (BaseType::Int, Value::Int(_))
+                | (BaseType::Char, Value::Char(_)) => return Ok(value),
+                _ => {}
+            }
         }
 
-        match (&target_type.base, &value) {
-            (BaseType::Char, Value::Int(n)) => {
-                Ok(Value::Char((*n & 0xFF) as i8))
+        Err(RuntimeError::TypeError {
+            expected: target_type.to_string(),
+            got: match value {
+                Value::Uninitialized => "void".to_string(),
+                _ => format!("{:?}", value),
+            },
+            location,
+        })
+    }
+
+    /// Explicit conversion `(type)value`, which also allows int <-> pointer.
+    pub(crate) fn cast_value(
+        &self,
+        value: Value,
+        target_type: &Type,
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
+        match value {
+            _ if target_type.base == BaseType::Void
+                && !target_type.is_pointer() =>
+            {
+                Ok(Value::Uninitialized)
             }
-            (BaseType::Char, Value::Char(_)) => Ok(value),
-            (BaseType::Int, Value::Char(c)) => Ok(Value::Int(*c as i32)),
-            (BaseType::Int, Value::Int(_)) => Ok(value),
-            _ => Ok(value),
+            Value::Int(n) if target_type.is_pointer() && n != 0 => {
+                Ok(Value::Pointer(n as i64 as u64))
+            }
+            Value::Pointer(_) | Value::Null if !target_type.is_pointer() => {
+                let addr = value.as_pointer().unwrap_or(0);
+                self.coerce_value_to_type(
+                    Value::Int(addr as i32),
+                    target_type,
+                    location,
+                )
+            }
+            _ => self.coerce_value_to_type(value, target_type, location),
         }
     }
 
@@ -259,7 +277,7 @@ impl Interpreter {
         match val {
             Value::Int(n) => Ok(*n != 0),
             Value::Char(c) => Ok(*c != 0),
-            Value::Pointer(_) => Ok(true),
+            Value::Pointer(addr) => Ok(*addr != 0),
             Value::Null => Ok(false),
             _ => Err(RuntimeError::TypeError {
                 expected: "int or pointer".to_string(),

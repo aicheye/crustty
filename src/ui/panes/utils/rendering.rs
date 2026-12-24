@@ -12,9 +12,21 @@ use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
+/// Rows drawn for one variable or heap block. Drawing every element of a very
+/// large array on each frame makes the interface lag.
+pub(crate) const MAX_ROWS: usize = 1000;
+
 pub(crate) struct RenderCtx<'a, S: BuildHasher> {
     pub struct_defs: &'a HashMap<String, StructDef, S>,
     pub content_width: usize,
+    /// Stop adding array elements once the pane has this many rows
+    pub row_limit: usize,
+}
+
+/// A row that says how much was left out.
+pub(crate) fn hidden_row(count: usize, unit: &str) -> ListItem<'static> {
+    ListItem::new(format!("  … {} more {} not shown", count, unit))
+        .style(Style::default().fg(DEFAULT_THEME.comment))
 }
 
 /// Render array elements recursively with proper nesting and indentation
@@ -39,6 +51,10 @@ pub(crate) fn render_array_elements<'a, S: BuildHasher>(
     let elem_size = sizeof_type(&elem_type, ctx.struct_defs) as u64;
 
     for (idx, elem_value) in elements.iter().enumerate() {
+        if all_items.len() >= ctx.row_limit {
+            all_items.push(hidden_row(elements.len() - idx, "elements"));
+            return;
+        }
         let elem_address = base_address + (idx as u64 * elem_size);
         let addr_span = Span::styled(
             format!("0x{:08x} ", elem_address),
@@ -185,47 +201,32 @@ pub(crate) fn render_struct_fields<'a, S: BuildHasher>(
     indent_level: usize,
     ctx: &RenderCtx<'a, S>,
 ) {
-    // Calculate field offsets to show addresses and types
-    let field_info: std::collections::HashMap<String, (usize, Type)> =
-        if let BaseType::Struct(struct_name) = &parent_type.base {
-            if let Some(struct_def) = ctx.struct_defs.get(struct_name) {
-                calculate_field_offsets(&struct_def.fields, ctx.struct_defs)
-                    .into_iter()
-                    .map(|(name, offset, _size, field_type)| {
-                        (name, (offset, field_type))
-                    })
-                    .collect()
-            } else {
-                std::collections::HashMap::new()
-            }
-        } else {
-            std::collections::HashMap::new()
+    let BaseType::Struct(struct_name) = &parent_type.base else {
+        return;
+    };
+    let Some(struct_def) = ctx.struct_defs.get(struct_name) else {
+        return;
+    };
+
+    // Declaration order, which is also address order
+    for (field_name, offset, _size, field_type) in
+        calculate_field_offsets(&struct_def.fields, ctx.struct_defs)
+    {
+        let Some(field_value) = fields.get(&field_name) else {
+            continue;
         };
-
-    // Sort fields alphabetically for consistent display
-    let mut sorted_fields: Vec<_> = fields.iter().collect();
-    sorted_fields.sort_by_key(|(k, _)| *k);
-
-    for (field_name, field_value) in sorted_fields {
-        // Calculate field address and get type if we have field information
-        let (field_addr_span, type_annotation, field_type_opt) =
-            if let Some((offset, field_type)) = field_info.get(field_name) {
-                let addr_span = Span::styled(
-                    format!("0x{:08x} ", base_address + (*offset as u64)),
-                    Style::default().fg(DEFAULT_THEME.comment),
-                );
-                let type_str =
-                    format_type_annotation(field_type, ctx.struct_defs);
-                (addr_span, type_str, Some(field_type.clone()))
-            } else {
-                (Span::raw("              "), String::new(), None)
-            };
+        let field_address = base_address + offset as u64;
+        let field_addr_span = Span::styled(
+            format!("0x{:08x} ", field_address),
+            Style::default().fg(DEFAULT_THEME.comment),
+        );
+        let type_annotation =
+            format_type_annotation(&field_type, ctx.struct_defs);
 
         let indent = "  ".repeat(indent_level);
 
-        // Check if this field is itself a struct
-        if let Value::Struct(nested_fields) = field_value {
-            // Struct field - render header and recurse
+        // Structs and arrays get a header line followed by their contents
+        if matches!(field_value, Value::Struct(_) | Value::Array(_)) {
             // Calculate padding for right-alignment
             let field_str = format!(".{} ", field_name);
             let left_width = 11 + indent.len() + field_str.len() + 2; // +2 for ": "
@@ -250,21 +251,27 @@ pub(crate) fn render_struct_fields<'a, S: BuildHasher>(
 
             all_items.push(ListItem::new(Line::from(spans)));
 
-            // Recursively render nested struct fields
-            if let Some(field_type) = field_type_opt {
-                if let Some((offset, _)) = field_info.get(field_name) {
-                    render_struct_fields(
-                        all_items,
-                        nested_fields,
-                        &field_type,
-                        base_address + (*offset as u64),
-                        indent_level + 1,
-                        ctx,
-                    );
-                }
+            match field_value {
+                Value::Struct(nested_fields) => render_struct_fields(
+                    all_items,
+                    nested_fields,
+                    &field_type,
+                    field_address,
+                    indent_level + 1,
+                    ctx,
+                ),
+                Value::Array(elements) => render_array_elements(
+                    all_items,
+                    elements,
+                    &field_type,
+                    field_address,
+                    indent_level + 1,
+                    ctx,
+                ),
+                _ => {}
             }
         } else {
-            // Non-struct field - render as a single line
+            // Scalar field - render as a single line
             let val_spans =
                 format_value_styled(field_value, ctx.struct_defs, 1);
 

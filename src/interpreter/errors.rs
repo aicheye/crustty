@@ -264,7 +264,8 @@ impl fmt::Display for RuntimeError {
                 write!(
                     f,
                     "Buffer overrun at line {}: index {} out of bounds for size {}",
-                    location.line, index, size
+                    // Negative indexes are stored wrapped
+                    location.line, *index as isize, size
                 )
             }
             RuntimeError::ConstModification { var, location } => {
@@ -294,7 +295,7 @@ impl fmt::Display for RuntimeError {
             RuntimeError::SnapshotLimitExceeded { current, limit } => {
                 write!(
                     f,
-                    "Snapshot memory limit exceeded: {} bytes used, limit is {}",
+                    "Snapshot memory limit exceeded: {} bytes used, limit is {} (the program may contain an infinite loop)",
                     current, limit
                 )
             }

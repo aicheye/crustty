@@ -19,6 +19,7 @@
 //! a common source of undefined behavior in C.
 
 use rustc_hash::FxHashMap;
+use std::mem::size_of;
 
 /// Runtime values in the interpreter
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -87,7 +88,24 @@ impl Value {
 
     /// Check if this value is null
     pub fn is_null(&self) -> bool {
-        matches!(self, Value::Null)
+        matches!(self, Value::Null | Value::Pointer(0))
+    }
+
+    /// Approximate bytes this value allocates outside of `size_of::<Value>()`
+    pub fn heap_size(&self) -> usize {
+        // Field name string plus map entry overhead
+        const FIELD_OVERHEAD: usize = size_of::<Value>() + 64;
+        match self {
+            Value::Struct(fields) => fields
+                .values()
+                .map(|v| FIELD_OVERHEAD + v.heap_size())
+                .sum(),
+            Value::Array(elements) => elements
+                .iter()
+                .map(|v| size_of::<Value>() + v.heap_size())
+                .sum(),
+            _ => 0,
+        }
     }
 
     /// Check if this value is a pointer (including null)

@@ -20,8 +20,9 @@
 
 use super::utils::{
     format_type_annotation, format_value_styled, render_array_elements,
-    render_struct_fields, RenderCtx,
+    render_struct_fields, RenderCtx, MAX_ROWS,
 };
+use crate::interpreter::constants::GLOBALS_FRAME;
 use crate::memory::{stack::Stack, value::Value};
 use crate::parser::ast::StructDef;
 use crate::ui::theme::DEFAULT_THEME;
@@ -34,6 +35,7 @@ use ratatui::{
 };
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 
 /// Scroll state for the stack pane
 pub struct StackScrollState {
@@ -48,7 +50,7 @@ pub struct StackRenderData<'a, S: BuildHasher, T: BuildHasher> {
     pub source_code: &'a str,
     pub return_value: Option<&'a Value>,
     pub function_defs:
-        &'a HashMap<String, crate::interpreter::engine::FunctionDef, T>,
+        &'a HashMap<String, Arc<crate::interpreter::engine::FunctionDef>, T>,
     pub error_address: Option<u64>,
     pub is_focused: bool,
     pub scroll_state: &'a mut StackScrollState,
@@ -98,7 +100,11 @@ pub fn render_stack_pane<S: BuildHasher, T: BuildHasher>(
                 ),
                 Span::styled("│ ", Style::default().fg(DEFAULT_THEME.comment)),
                 Span::styled(
-                    format!("{}()", stack_frame.function_name),
+                    if stack_frame.function_name == GLOBALS_FRAME {
+                        "globals".to_string()
+                    } else {
+                        format!("{}()", stack_frame.function_name)
+                    },
                     Style::default()
                         .fg(DEFAULT_THEME.function)
                         .add_modifier(Modifier::BOLD),
@@ -356,6 +362,7 @@ pub fn render_stack_pane<S: BuildHasher, T: BuildHasher>(
                             let ctx = RenderCtx {
                                 struct_defs: data.struct_defs,
                                 content_width,
+                                row_limit: all_items.len() + MAX_ROWS,
                             };
                             // Render array elements with addresses
                             render_array_elements(
@@ -420,6 +427,7 @@ pub fn render_stack_pane<S: BuildHasher, T: BuildHasher>(
                             let ctx = RenderCtx {
                                 struct_defs: data.struct_defs,
                                 content_width,
+                                row_limit: all_items.len() + MAX_ROWS,
                             };
                             // Render struct fields recursively
                             render_struct_fields(

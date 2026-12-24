@@ -26,13 +26,17 @@ use crate::parser::lexer::Token;
 use crate::parser::parse::{ParseError, Parser};
 
 impl Parser {
-    /// Parse expression (top-level entry point)
+    /// Parse expression (top-level entry point), including the comma operator
     pub(crate) fn parse_expression(&mut self) -> Result<AstNode, ParseError> {
-        self.parse_assignment()
+        let dummy_loc = SourceLocation::new(0, 0);
+        self.parse_left_assoc_binary(
+            Self::parse_assignment,
+            &[(Token::Comma(dummy_loc), BinOp::Comma)],
+        )
     }
 
     /// Parse assignment or ternary (right-associative)
-    fn parse_assignment(&mut self) -> Result<AstNode, ParseError> {
+    pub(crate) fn parse_assignment(&mut self) -> Result<AstNode, ParseError> {
         let expr = self.parse_ternary()?;
 
         // Check for assignment operators
@@ -57,6 +61,16 @@ impl Parser {
             Some(BinOp::DivAssign)
         } else if self.match_token(&Token::PercentEq(loc)) {
             Some(BinOp::ModAssign)
+        } else if self.match_token(&Token::AmpEq(loc)) {
+            Some(BinOp::BitAndAssign)
+        } else if self.match_token(&Token::PipeEq(loc)) {
+            Some(BinOp::BitOrAssign)
+        } else if self.match_token(&Token::CaretEq(loc)) {
+            Some(BinOp::BitXorAssign)
+        } else if self.match_token(&Token::LtLtEq(loc)) {
+            Some(BinOp::ShlAssign)
+        } else if self.match_token(&Token::GtGtEq(loc)) {
+            Some(BinOp::ShrAssign)
         } else {
             None
         };
@@ -302,7 +316,7 @@ impl Parser {
 
         // Prefix operators
         if self.match_token(&Token::Bang(loc)) {
-            let operand = Box::new(self.parse_unary()?);
+            let operand = Box::new(self.parse_cast()?);
             return Ok(AstNode::UnaryOp {
                 op: UnOp::Not,
                 operand,
@@ -311,7 +325,7 @@ impl Parser {
         }
 
         if self.match_token(&Token::Tilde(loc)) {
-            let operand = Box::new(self.parse_unary()?);
+            let operand = Box::new(self.parse_cast()?);
             return Ok(AstNode::UnaryOp {
                 op: UnOp::BitNot,
                 operand,
@@ -320,7 +334,7 @@ impl Parser {
         }
 
         if self.match_token(&Token::Minus(loc)) {
-            let operand = Box::new(self.parse_unary()?);
+            let operand = Box::new(self.parse_cast()?);
             return Ok(AstNode::UnaryOp {
                 op: UnOp::Neg,
                 operand,
@@ -330,11 +344,11 @@ impl Parser {
 
         if self.match_token(&Token::Plus(loc)) {
             // Unary plus: just return the operand
-            return self.parse_unary();
+            return self.parse_cast();
         }
 
         if self.match_token(&Token::Amp(loc)) {
-            let operand = Box::new(self.parse_unary()?);
+            let operand = Box::new(self.parse_cast()?);
             return Ok(AstNode::UnaryOp {
                 op: UnOp::AddrOf,
                 operand,
@@ -343,7 +357,7 @@ impl Parser {
         }
 
         if self.match_token(&Token::Star(loc)) {
-            let operand = Box::new(self.parse_unary()?);
+            let operand = Box::new(self.parse_cast()?);
             return Ok(AstNode::UnaryOp {
                 op: UnOp::Deref,
                 operand,
@@ -370,31 +384,20 @@ impl Parser {
         }
 
         if self.match_token(&Token::Sizeof(loc)) {
-            self.expect_token(
-                &Token::LParen(self.current_location()),
-                "Expected '(' after 'sizeof'",
-            )?;
-
-            // Try to parse as type
+            // sizeof(type)
             let saved_pos = self.position;
-            if self.is_type_keyword() {
+            if self.match_token(&Token::LParen(loc)) && self.is_type_keyword() {
                 let target_type = self.parse_type()?;
-                if self.match_token(&Token::RParen(self.current_location())) {
-                    return Ok(AstNode::SizeofType {
-                        target_type,
-                        location: loc,
-                    });
-                }
+                self.expect_rparen("after sizeof type")?;
+                return Ok(AstNode::SizeofType {
+                    target_type,
+                    location: loc,
+                });
             }
 
-            // Otherwise, parse as expression
+            // sizeof expr
             self.position = saved_pos;
-            let expr = Box::new(self.parse_expression()?);
-            self.expect_token(
-                &Token::RParen(self.current_location()),
-                "Expected ')' after sizeof expression",
-            )?;
-
+            let expr = Box::new(self.parse_unary()?);
             return Ok(AstNode::SizeofExpr {
                 expr,
                 location: loc,
@@ -489,7 +492,7 @@ impl Parser {
         }
 
         loop {
-            args.push(self.parse_expression()?);
+            args.push(self.parse_assignment()?);
 
             if !self.match_token(&Token::Comma(self.current_location())) {
                 break;
@@ -516,8 +519,13 @@ impl Parser {
         }
 
         // String literal
-        if let Token::StringLiteral(s, loc) = self.peek_token() {
+        if let Token::StringLiteral(mut s, loc) = self.peek_token() {
             self.advance();
+            // Adjacent literals are one string
+            while let Token::StringLiteral(next, _) = self.peek_token() {
+                s.push_str(&next);
+                self.advance();
+            }
             return Ok(AstNode::StringLiteral(s, loc));
         }
 

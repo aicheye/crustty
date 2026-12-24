@@ -1,11 +1,15 @@
 //! Lexer (tokenizer) for C source code
 //!
 //! Converts raw source text into a flat [`Token`] stream consumed by the parser.
-//! `#include` and other preprocessor directives are silently skipped rather than
-//! parsed, matching the interpreter's no-preprocessor policy.
+//! Object-like macros (`#define SIZE 10`) are expanded. `#include` and all other
+//! preprocessor directives are skipped.
 
 use super::ast::SourceLocation;
+use rustc_hash::FxHashMap;
 use std::fmt;
+
+/// Nesting limit for macros that refer to other macros.
+const MAX_MACRO_DEPTH: usize = 16;
 
 /// All token variants produced by the lexer.
 ///
@@ -78,6 +82,11 @@ pub enum Token {
     StarEq(SourceLocation),    // *=
     SlashEq(SourceLocation),   // /=
     PercentEq(SourceLocation), // %=
+    AmpEq(SourceLocation),     // &=
+    PipeEq(SourceLocation),    // |=
+    CaretEq(SourceLocation),   // ^=
+    LtLtEq(SourceLocation),    // <<=
+    GtGtEq(SourceLocation),    // >>= // %=
 
     // Increment/Decrement
     PlusPlus(SourceLocation),   // ++
@@ -158,6 +167,11 @@ impl Token {
             | Token::StarEq(loc)
             | Token::SlashEq(loc)
             | Token::PercentEq(loc)
+            | Token::AmpEq(loc)
+            | Token::PipeEq(loc)
+            | Token::CaretEq(loc)
+            | Token::LtLtEq(loc)
+            | Token::GtGtEq(loc)
             | Token::PlusPlus(loc)
             | Token::MinusMinus(loc)
             | Token::Dot(loc)
@@ -236,6 +250,11 @@ impl fmt::Display for Token {
             Token::StarEq(_) => write!(f, "'*='"),
             Token::SlashEq(_) => write!(f, "'/='"),
             Token::PercentEq(_) => write!(f, "'%='"),
+            Token::AmpEq(_) => write!(f, "'&='"),
+            Token::PipeEq(_) => write!(f, "'|='"),
+            Token::CaretEq(_) => write!(f, "'^='"),
+            Token::LtLtEq(_) => write!(f, "'<<='"),
+            Token::GtGtEq(_) => write!(f, "'>>='"),
             Token::PlusPlus(_) => write!(f, "'++'"),
             Token::MinusMinus(_) => write!(f, "'--'"),
             Token::Dot(_) => write!(f, "'.'"),
@@ -280,6 +299,9 @@ pub struct Lexer {
     position: usize,
     line: usize,
     column: usize,
+    /// Object-like macros: name -> replacement text
+    macros: FxHashMap<String, String>,
+    macro_depth: usize,
 }
 
 impl Lexer {
@@ -290,6 +312,8 @@ impl Lexer {
             position: 0,
             line: 1,
             column: 1,
+            macros: FxHashMap::default(),
+            macro_depth: 0,
         }
     }
 
@@ -305,13 +329,17 @@ impl Lexer {
                 break;
             }
 
-            // Skip #include directives (per DISCOVERY.md)
             if self.peek() == Some('#') {
-                self.skip_preprocessor_directive()?;
+                self.preprocessor_directive()?;
                 continue;
             }
 
-            tokens.push(self.next_token()?);
+            match self.next_token()? {
+                Token::Ident(name, loc) if self.macros.contains_key(&name) => {
+                    tokens.extend(self.expand_macro(&name, loc)?);
+                }
+                token => tokens.push(token),
+            }
         }
 
         Ok(tokens)
@@ -410,7 +438,12 @@ impl Lexer {
                     Ok(Token::Le(loc))
                 } else if self.peek() == Some('<') {
                     self.advance();
-                    Ok(Token::LtLt(loc))
+                    if self.peek() == Some('=') {
+                        self.advance();
+                        Ok(Token::LtLtEq(loc))
+                    } else {
+                        Ok(Token::LtLt(loc))
+                    }
                 } else {
                     Ok(Token::Lt(loc))
                 }
@@ -421,7 +454,12 @@ impl Lexer {
                     Ok(Token::Ge(loc))
                 } else if self.peek() == Some('>') {
                     self.advance();
-                    Ok(Token::GtGt(loc))
+                    if self.peek() == Some('=') {
+                        self.advance();
+                        Ok(Token::GtGtEq(loc))
+                    } else {
+                        Ok(Token::GtGt(loc))
+                    }
                 } else {
                     Ok(Token::Gt(loc))
                 }
@@ -430,6 +468,9 @@ impl Lexer {
                 if self.peek() == Some('&') {
                     self.advance();
                     Ok(Token::AndAnd(loc))
+                } else if self.peek() == Some('=') {
+                    self.advance();
+                    Ok(Token::AmpEq(loc))
                 } else {
                     Ok(Token::Amp(loc))
                 }
@@ -438,11 +479,21 @@ impl Lexer {
                 if self.peek() == Some('|') {
                     self.advance();
                     Ok(Token::OrOr(loc))
+                } else if self.peek() == Some('=') {
+                    self.advance();
+                    Ok(Token::PipeEq(loc))
                 } else {
                     Ok(Token::Pipe(loc))
                 }
             }
-            '^' => Ok(Token::Caret(loc)),
+            '^' => {
+                if self.peek() == Some('=') {
+                    self.advance();
+                    Ok(Token::CaretEq(loc))
+                } else {
+                    Ok(Token::Caret(loc))
+                }
+            }
             '~' => Ok(Token::Tilde(loc)),
             '.' => Ok(Token::Dot(loc)),
             '?' => Ok(Token::Question(loc)),
@@ -482,23 +533,7 @@ impl Lexer {
                     location: self.current_location(),
                 })?;
 
-                let unescaped = match escaped {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    '\\' => '\\',
-                    '"' => '"',
-                    '0' => '\0',
-                    _ => {
-                        return Err(LexError {
-                            message: format!(
-                                "Unknown escape sequence: \\{}",
-                                escaped
-                            ),
-                            location: self.current_location(),
-                        });
-                    }
-                };
+                let unescaped = self.escape_sequence(escaped)? as char;
                 string.push(unescaped);
             } else {
                 string.push(ch);
@@ -529,45 +564,7 @@ impl Lexer {
                 location: self.current_location(),
             })?;
 
-            match escaped {
-                'n' => '\n' as i8,
-                't' => '\t' as i8,
-                'r' => '\r' as i8,
-                '\\' => '\\' as i8,
-                '\'' => '\'' as i8,
-                '0' => 0,
-                'x' => {
-                    // Hex escape: \xHH
-                    let hex1 = self.advance().ok_or_else(|| LexError {
-                        message: "Incomplete hex escape sequence".to_string(),
-                        location: self.current_location(),
-                    })?;
-                    let hex2 = self.advance().ok_or_else(|| LexError {
-                        message: "Incomplete hex escape sequence".to_string(),
-                        location: self.current_location(),
-                    })?;
-
-                    let hex_str = format!("{}{}", hex1, hex2);
-                    u8::from_str_radix(&hex_str, 16).map(|v| v as i8).map_err(
-                        |_| LexError {
-                            message: format!(
-                                "Invalid hex escape sequence: \\x{}",
-                                hex_str
-                            ),
-                            location: self.current_location(),
-                        },
-                    )?
-                }
-                _ => {
-                    return Err(LexError {
-                        message: format!(
-                            "Unknown escape sequence: \\{}",
-                            escaped
-                        ),
-                        location: self.current_location(),
-                    });
-                }
-            }
+            self.escape_sequence(escaped)? as i8
         } else {
             ch as i8
         };
@@ -584,27 +581,86 @@ impl Lexer {
         Ok(Token::CharLiteral(value, loc))
     }
 
-    /// Parse numeric literal (integers only)
+    /// Decode the escape sequence whose first character after `\\` is `escaped`.
+    fn escape_sequence(&mut self, escaped: char) -> Result<u8, LexError> {
+        Ok(match escaped {
+            'n' => b'\n',
+            't' => b'\t',
+            'r' => b'\r',
+            'a' => 0x07,
+            'b' => 0x08,
+            'f' => 0x0c,
+            'v' => 0x0b,
+            '\\' | '\'' | '"' | '?' => escaped as u8,
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    match self.peek().and_then(|c| c.to_digit(8)) {
+                        Some(digit) => value = value * 8 + digit,
+                        None => break,
+                    }
+                    self.advance();
+                }
+                value as u8
+            }
+            'x' => {
+                let mut value = None;
+                while let Some(digit) = self.peek().and_then(|c| c.to_digit(16))
+                {
+                    value = Some((value.unwrap_or(0u32) << 4 | digit) & 0xff);
+                    self.advance();
+                }
+                value.ok_or_else(|| LexError {
+                    message: "Incomplete hex escape sequence".to_string(),
+                    location: self.current_location(),
+                })? as u8
+            }
+            _ => {
+                return Err(LexError {
+                    message: format!("Unknown escape sequence: \\{}", escaped),
+                    location: self.current_location(),
+                });
+            }
+        })
+    }
+
+    /// Parse numeric literal: decimal, octal (`010`), or hex (`0xFF`), with
+    /// optional `u`/`l` suffixes. Hex and octal values wrap to 32 bits.
     fn number_literal(&mut self, first_digit: char) -> Result<Token, LexError> {
         let loc = SourceLocation::new(self.line, self.column - 1);
-        let mut num_str = String::new();
-        num_str.push(first_digit);
+        let mut text = String::from(first_digit);
 
         while let Some(ch) = self.peek() {
-            if ch.is_ascii_digit() {
-                num_str.push(ch);
-                self.advance();
-            } else {
+            if !ch.is_ascii_alphanumeric() && ch != '_' {
                 break;
             }
+            text.push(ch);
+            self.advance();
         }
 
-        let value = num_str.parse::<i32>().map_err(|_| LexError {
-            message: format!("Invalid integer literal: {}", num_str),
-            location: loc,
-        })?;
+        if self.peek() == Some('.') {
+            return Err(LexError {
+                message: "Floating-point numbers are not supported".to_string(),
+                location: loc,
+            });
+        }
 
-        Ok(Token::IntLiteral(value, loc))
+        let is_hex = text.starts_with("0x") || text.starts_with("0X");
+        let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
+        let value = if is_hex {
+            u32::from_str_radix(&digits[2..], 16).map(|n| n as i32)
+        } else if digits.len() > 1 && digits.starts_with('0') {
+            u32::from_str_radix(&digits[1..], 8).map(|n| n as i32)
+        } else {
+            digits.parse::<i32>()
+        };
+
+        value
+            .map(|n| Token::IntLiteral(n, loc))
+            .map_err(|_| LexError {
+                message: format!("Invalid integer literal: {}", text),
+                location: loc,
+            })
     }
 
     /// Parse identifier or keyword
@@ -707,15 +763,68 @@ impl Lexer {
         })
     }
 
-    /// Skip preprocessor directive (#include, etc.)
-    fn skip_preprocessor_directive(&mut self) -> Result<(), LexError> {
-        while let Some(ch) = self.peek() {
-            self.advance();
-            if ch == '\n' {
-                break;
+    /// Record `#define NAME text`; skip every other directive.
+    fn preprocessor_directive(&mut self) -> Result<(), LexError> {
+        let loc = self.current_location();
+        let mut line = String::new();
+        while let Some(ch) = self.advance() {
+            match ch {
+                '\n' if line.ends_with('\\') => {
+                    line.pop();
+                }
+                '\n' => break,
+                '\r' => {}
+                _ => line.push(ch),
             }
         }
+
+        let directive = line[1..].trim_start();
+        let Some(definition) = directive
+            .strip_prefix("define")
+            .filter(|rest| rest.starts_with([' ', '\t']))
+        else {
+            return Ok(());
+        };
+
+        let definition = definition.trim_start();
+        let name_len = definition
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(definition.len());
+        let (name, body) = definition.split_at(name_len);
+        if body.starts_with('(') {
+            return Err(LexError {
+                message: format!(
+                    "Function-like macro '{}' is not supported",
+                    name
+                ),
+                location: loc,
+            });
+        }
+        self.macros.insert(name.to_string(), body.to_string());
         Ok(())
+    }
+
+    /// Tokenize a macro's replacement text as if it appeared at `loc`.
+    fn expand_macro(
+        &self,
+        name: &str,
+        loc: SourceLocation,
+    ) -> Result<Vec<Token>, LexError> {
+        if self.macro_depth >= MAX_MACRO_DEPTH {
+            return Err(LexError {
+                message: format!("Macro '{}' is nested too deeply", name),
+                location: loc,
+            });
+        }
+
+        let mut lexer = Lexer::new(&self.macros[name]);
+        lexer.line = loc.line;
+        lexer.column = loc.column;
+        lexer.macros = self.macros.clone();
+        lexer.macro_depth = self.macro_depth + 1;
+        let mut tokens = lexer.tokenize()?;
+        tokens.pop(); // Eof
+        Ok(tokens)
     }
 
     /// Peek at current character without consuming

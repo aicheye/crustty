@@ -53,6 +53,8 @@ impl From<LexError> for ParseError {
 pub struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) position: usize,
+    /// Location of the name in the most recently parsed declarator
+    pub(crate) previous_name_location: SourceLocation,
 }
 
 impl Parser {
@@ -62,6 +64,7 @@ impl Parser {
         Ok(Self {
             tokens,
             position: 0,
+            previous_name_location: SourceLocation::new(1, 1),
         })
     }
 
@@ -70,9 +73,7 @@ impl Parser {
         let mut program = Program::new();
 
         while !self.is_at_end() {
-            // Parse top-level declaration (function or struct)
-            let decl = self.parse_top_level_declaration()?;
-            program.nodes.push(decl);
+            self.parse_top_level_declaration(&mut program.nodes)?;
         }
 
         Ok(program)

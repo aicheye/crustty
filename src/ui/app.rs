@@ -4,7 +4,9 @@ use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
 use crate::parser::ast::SourceLocation;
 use crate::snapshot::{TerminalLine, TerminalLineKind};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+};
 use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout},
@@ -244,7 +246,7 @@ impl App {
             .lines
             .iter()
             .filter(|l| l.kind == TerminalLineKind::Input)
-            .cloned()
+            .map(|l| l.as_ref().clone())
             .collect();
     }
 
@@ -307,14 +309,11 @@ impl App {
                                 if message == "Reached end of execution" {
                                     self.is_playing = false;
                                     self.status_message = message.clone();
-                                    self.last_play_time = Instant::now();
-                                    return Ok(());
+                                    continue;
                                 }
                             }
-                            self.error_state =
-                                Some(ErrorState::RuntimeError(e.clone()));
                             self.is_playing = false;
-                            self.status_message = format!("Error: {}", e);
+                            self.show_runtime_error(e);
                         }
                     }
                     self.last_play_time = Instant::now();
@@ -487,6 +486,14 @@ impl App {
 
     /// Handle keyboard events
     fn handle_key_event(&mut self, key: KeyEvent) {
+        // Raw mode delivers Ctrl-C as a key press
+        if key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.should_quit = true;
+            return;
+        }
+
         // ── scanf input mode ──────────────────────────────────────────────────
         if self.is_in_scanf_input_mode() {
             match key.code {
@@ -510,11 +517,7 @@ impl App {
                                     "Input accepted".to_string();
                             }
                         }
-                        Err(e) => {
-                            self.error_state =
-                                Some(ErrorState::RuntimeError(e.clone()));
-                            self.status_message = format!("Error: {}", e);
-                        }
+                        Err(e) => self.show_runtime_error(e),
                     }
                     return;
                 }
@@ -551,18 +554,20 @@ impl App {
                 }
 
                 self.is_playing = false;
-                let n = c.to_digit(10).unwrap() as usize;
-                let mut stepped = 0;
+                let n = c.to_digit(10).unwrap_or(0);
+                let start = self.interpreter.history_position();
                 for _ in 0..n {
-                    if self.interpreter.step_forward().is_ok() {
-                        stepped += 1;
-                    } else {
-                        break;
+                    let before = self.interpreter.history_position();
+                    self.step_forward();
+                    if self.interpreter.history_position() == before {
+                        // End of history, or a runtime error
+                        return;
                     }
                 }
-                self.status_message =
-                    format!("Stepped forward {} step(s)", stepped);
-                self.terminal_scroll.offset = usize::MAX;
+                self.status_message = format!(
+                    "Stepped forward {} step(s)",
+                    self.interpreter.history_position() - start
+                );
                 self.check_and_activate_scanf_mode();
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -667,21 +672,13 @@ impl App {
                 }
 
                 self.is_playing = false;
-                let total = self.interpreter.total_snapshots();
-                if total > 0 {
-                    while self.interpreter.history_position() + 1 < total {
-                        if self.interpreter.step_forward().is_err() {
-                            break;
-                        }
-                    }
-                }
+                self.interpreter.jump_to_end();
                 self.status_message = "Jumped to end".to_string();
                 self.terminal_scroll.offset = usize::MAX;
                 self.check_and_activate_scanf_mode();
             }
             KeyCode::Backspace => {
-                if let Some(error) = &self.error_state {
-                    self.status_message = error.message();
+                if self.is_blocked_by_parse_error() {
                     return;
                 }
 
@@ -718,16 +715,30 @@ impl App {
                         return;
                     }
                 }
-                self.error_state = Some(ErrorState::RuntimeError(e.clone()));
-                self.status_message = format!("Error: {}", e);
+                self.show_runtime_error(e);
             }
         }
     }
 
+    fn show_runtime_error(&mut self, error: RuntimeError) {
+        self.status_message = format!("Error: {}", error);
+        self.error_state = Some(ErrorState::RuntimeError(error));
+    }
+
+    /// Clear a runtime error before moving back in history. A parse error stays,
+    /// because there is no history to move through.
+    fn is_blocked_by_parse_error(&mut self) -> bool {
+        if let Some(error @ ErrorState::ParseError { .. }) = &self.error_state {
+            self.status_message = error.message();
+            return true;
+        }
+        self.error_state = None;
+        false
+    }
+
     /// Step backward in execution
     fn step_backward(&mut self) {
-        if let Some(error) = &self.error_state {
-            self.status_message = error.message();
+        if self.is_blocked_by_parse_error() {
             return;
         }
 
@@ -766,16 +777,14 @@ impl App {
                         return;
                     }
                 }
-                self.error_state = Some(ErrorState::RuntimeError(e.clone()));
-                self.status_message = format!("Error: {}", e);
+                self.show_runtime_error(e);
             }
         }
     }
 
     /// Step back over: inverse of step over
     fn step_back_over(&mut self) {
-        if let Some(error) = &self.error_state {
-            self.status_message = error.message();
+        if self.is_blocked_by_parse_error() {
             return;
         }
 
@@ -796,8 +805,7 @@ impl App {
                         return;
                     }
                 }
-                self.error_state = Some(ErrorState::RuntimeError(e.clone()));
-                self.status_message = format!("Error: {}", e);
+                self.show_runtime_error(e);
             }
         }
     }

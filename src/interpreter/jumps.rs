@@ -7,7 +7,7 @@
 use crate::interpreter::engine::{ControlFlow, Interpreter};
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::value::Value;
-use crate::parser::ast::{AstNode, CaseNode, SourceLocation};
+use crate::parser::ast::{AstNode, BaseType, CaseNode, SourceLocation, Type};
 
 impl Interpreter {
     /// Executes a `return` statement, capturing a snapshot at the return site.
@@ -21,8 +21,14 @@ impl Interpreter {
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
         if let Some(ret_expr) = expr {
-            let return_val = self.evaluate_expr(ret_expr)?;
-            self.return_value = Some(return_val);
+            let value = self.evaluate_expr(ret_expr)?;
+            self.return_value = match self.current_return_type() {
+                Some(ty) if ty.is_pointer() || ty.base != BaseType::Void => {
+                    self.note_pointer_type(&value, &ty);
+                    Some(self.coerce_value_to_type(value, &ty, location)?)
+                }
+                _ => None,
+            };
         } else {
             self.return_value = None;
         }
@@ -32,10 +38,16 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Return type of the function that is currently executing.
+    fn current_return_type(&self) -> Option<Type> {
+        let name = &self.stack.current_frame()?.function_name;
+        Some(self.function_defs.get(name)?.return_type.clone())
+    }
+
     /// Executes a `switch` statement.
     ///
     /// Evaluates the switch expression, then scans the case list for a matching
-    /// value (using [`Self::values_equal`]). Falls through to the `default` case
+    /// value. Falls through to the `default` case
     /// if present and no value matched. Executes cases sequentially with
     /// fall-through semantics until a `break` (or end of case list) is reached.
     pub(crate) fn execute_switch(
@@ -83,24 +95,14 @@ impl Interpreter {
                     CaseNode::Default { statements, .. } => statements,
                 };
 
-                for stmt in statements {
-                    let needs_snapshot = self.execute_statement(stmt)?;
-
-                    if !matches!(self.control_flow, ControlFlow::Normal) {
-                        if matches!(self.control_flow, ControlFlow::Break) {
-                            self.control_flow = ControlFlow::Normal;
-                            self.exit_scope();
-                            return Ok(());
-                        }
-
-                        // finished, goto_target, should_continue -> propagate
-                        self.exit_scope();
-                        return Ok(());
+                self.execute_statements(statements)?;
+                if self.should_exit_block() {
+                    // `break` ends the switch; everything else propagates
+                    if matches!(self.control_flow, ControlFlow::Break) {
+                        self.control_flow = ControlFlow::Normal;
                     }
-
-                    if needs_snapshot {
-                        self.take_snapshot()?;
-                    }
+                    self.exit_scope();
+                    return Ok(());
                 }
             }
             self.exit_scope();
@@ -109,18 +111,10 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Returns `true` if two [`Value`]s compare equal by C semantics.
-    ///
-    /// `NULL` compares equal to `Pointer(0)` and to itself.
-    /// Values of incompatible types (e.g. `Int` vs `Pointer`) are never equal.
-    pub(crate) fn values_equal(&self, a: &Value, b: &Value) -> bool {
-        match (a, b) {
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Char(a), Value::Char(b)) => a == b,
-            (Value::Pointer(a), Value::Pointer(b)) => a == b,
-            (Value::Null, Value::Null) => true,
-            (Value::Null, Value::Pointer(0))
-            | (Value::Pointer(0), Value::Null) => true,
+    /// Returns `true` if a `case` value matches the switch value.
+    fn values_equal(&self, a: &Value, b: &Value) -> bool {
+        match (self.coerce_to_int(a), self.coerce_to_int(b)) {
+            (Some(a), Some(b)) => a == b,
             _ => false,
         }
     }

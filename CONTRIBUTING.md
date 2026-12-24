@@ -28,7 +28,7 @@ people is not.
 
 ### Prerequisites
 
-- Rust toolchain (stable, 1.70 or later). Install via [rustup](https://rustup.rs/).
+- Rust toolchain (stable, 1.88 or later). Install via [rustup](https://rustup.rs/).
 - A terminal with Unicode and true-color support (for running the TUI manually).
 
 ### Clone and build
@@ -129,7 +129,7 @@ TUI (src/ui/)
 | `parser/parse.rs` | `Parser` struct — entry point for parsing a full `Program`. |
 | `interpreter/engine.rs` | `Interpreter` struct — `run()`, `step_forward()`, `step_backward()`, snapshot management. |
 | `interpreter/expressions.rs` | Expression evaluation (~38 KB, the hot path). |
-| `interpreter/ops/` | Operator helpers split by class: `binary`, `unary`, `assign`, `access`, `structs`. |
+| `interpreter/ops/` | Operator helpers split by class: `binary`, `unary`, and `place` (all lvalue reads and writes). |
 | `interpreter/loops.rs` | `while`, `do-while`, `for` execution. |
 | `interpreter/jumps.rs` | `return` and `switch` execution. |
 | `interpreter/builtins.rs` | `printf`, `scanf`, `malloc`, `free`, `sizeof`. |
@@ -174,9 +174,9 @@ TUI (src/ui/)
   comments explain the purpose of the module and list its main types/functions.
 - **No `unwrap()` in production paths**: Return a `RuntimeError` instead. Reserve
   `unwrap()` / `expect()` for cases that are provably unreachable or in tests.
-- **Snapshots are cheap to take, expensive to store**: Prefer capturing more
-  snapshots for better TUI granularity; the `SnapshotManager` will evict old
-  ones if the memory limit is hit.
+- **Snapshots share memory**: Stack frames and heap blocks are copy-on-write, so
+  a step costs only what it changed. Execution stops with an error when the
+  history reaches the memory limit.
 
 ---
 
@@ -187,6 +187,7 @@ Tests live in two places:
 | Location | Purpose |
 |----------|---------|
 | `tests/integration_test.rs` | End-to-end tests: parse + execute a C snippet, assert on output / error |
+| `tests/program_tests.rs` | Whole programs in `tests/programs/`, compared with gcc's output, plus error-detection tests |
 | `tests/arithmetic_tests.rs` | Focused arithmetic and type-coercion tests |
 | `src/**/*.rs` (inline `#[cfg(test)]`) | Unit tests for individual functions |
 
@@ -228,17 +229,14 @@ The following items from `TRACKING.md` are good starting points:
 
 ### Language / interpreter
 
-- **Nested pointer member access** (`ptr->nested.field`) — currently incomplete.
-- **Backward `goto`** — forward-only `goto` is supported; backward jumps are not.
-- **`printf` width/precision modifiers** — `%5d`, `%.2f`, etc.
-- **Additional built-ins** — `memset`, `memcpy`, `strcpy`, `strlen`.
-- **Strict type checking** for assignments and function call arguments.
+- **`typedef`, `enum`, and function-like macros**.
+- **`goto` into nested blocks** — labels in the same or an enclosing block work.
+- **Strict type checking** of pointer types and struct names.
 
 ### TUI / UX
 
 - **Pagination** for the Stack and Heap panes — currently all items are rendered
   at once, which can be slow for large programs.
-- **Auto-scroll** to the active source line when stepping backward.
 - **`memset`/`memcpy` visualization** in the Heap pane.
 
 ### Unit / integration tests
@@ -249,8 +247,6 @@ The following items from `TRACKING.md` are good starting points:
 
 ### Performance / architecture
 
-- **Copy-on-write snapshots**: Instead of cloning the full stack and heap on
-  every statement, track diffs and reconstruct on demand.
 - **Snapshot save/load**: Serialize an execution trace to disk for later replay.
 
 ---

@@ -17,11 +17,28 @@ CRusTTY is an educational tool for understanding C program execution. It provide
 
 ### Supported C Subset
 
-- **Data Types**: `int`, `char`, `void`, structs, pointers, arrays
-- **Control Flow**: `if/else`, `while`, `for`, `do-while`, `switch/case`
-- **Operators**: Arithmetic, logical, bitwise, comparison, ternary
+- **Data Types**: `int`, `char`, `void`, structs, pointers, multi-dimensional arrays
+- **Declarations**: Global variables, prototypes, `const`, initializer lists (`int a[] = {1, 2}`)
+- **Control Flow**: `if/else`, `while`, `for`, `do-while`, `switch/case`, `goto`
+- **Operators**: Arithmetic, logical, bitwise, comparison, ternary, comma, all compound assignments
 - **Memory**: Stack-based local variables, dynamic heap allocation via `malloc`/`free`
-- **Built-ins**: `printf` and `scanf` (with format specifiers), `malloc`, `free`, `sizeof`
+- **Built-ins**:
+  - I/O: `printf` (with flags, width, and precision), `scanf`, `puts`, `putchar`
+  - Heap: `malloc`, `calloc`, `free`
+  - Strings and memory: `strlen`, `strcpy`, `strcat`, `strcmp`, `memset`, `memcpy`
+  - Other: `sizeof`, `abs`
+- **Macros**: Constants such as `#define SIZE 10`
+
+### Error Detection
+
+CRusTTY stops at the exact line of a memory error that a real C program might hide:
+
+- Out-of-bounds access on the stack and heap
+- Reads of uninitialized variables, struct fields, and heap memory
+- Use-after-free, double free, and invalid free
+- Pointers to variables that went out of scope
+- Writes to `const` data and string literals
+- Integer overflow, division by zero, and unbounded recursion
 
 ### TUI Interface
 
@@ -35,17 +52,25 @@ The terminal interface provides multiple panes:
 
 ### Keybindings
 
-- `n` / `Space`: Step forward
-- `b`: Step backward
-- `c`: Continue execution
-- `r`: Restart program
-- `q`: Quit
-- `esc`: Exit input mode (in `scanf` input prompt)
-- Arrow keys: Navigate through stack/heap panes
+- `→` / `←`: Step forward / backward
+- `1`-`9`: Step forward that many steps
+- `s` / `a`: Step over / step back over a loop or function call
+- `Space`: Play or pause (one step per second)
+- `Enter` / `Backspace`: Jump to the end / start
+- `Tab` / `Shift+Tab`: Focus the next / previous pane
+- `↑` / `↓`: Scroll the focused pane
+- `Esc`: Step back out of a `scanf` prompt
+- `q` / `Ctrl+C`: Quit
 
 ## Quick Start
 
-Precompiled binaries for the following platforms will be available in the releases section of the GitHub repository:
+Install with Cargo:
+
+```bash
+cargo install crustty
+```
+
+Precompiled binaries for the following platforms are available in the releases section of the GitHub repository:
 
 - Windows (x86_64 and ARM)
 - macOS (x86_64 and ARM)
@@ -73,7 +98,7 @@ crustty path/to/your/file.c
 
 ### Prerequisites
 
-- Rust toolchain (1.70 or later)
+- Rust toolchain (1.88 or later)
 - Terminal with Unicode and color support
 
 ### Building
@@ -111,21 +136,21 @@ src/
 │   ├── type_system.rs          # Type inference helpers
 │   ├── loops.rs                # while / do-while / for loop execution
 │   ├── jumps.rs                # return / switch execution
-│   ├── heap_serial.rs          # Value ↔ heap byte serialization
+│   ├── initializers.rs         # Variable initializers and brace lists
+│   ├── format.rs               # printf/scanf format specifications
+│   ├── encoding.rs             # Value ↔ byte conversion
 │   ├── errors.rs               # RuntimeError enum
 │   ├── constants.rs            # Address-space constants
 │   └── ops/                    # Operator implementations (impl Interpreter)
 │       ├── mod.rs              # Submodule declarations
 │       ├── binary.rs           # Arithmetic, comparison, bitwise, compound-assign
 │       ├── unary.rs            # Negation, NOT, increment/decrement
-│       ├── assign.rs           # Assignment to lvalues
-│       ├── access.rs           # Reading lvalues and resolving addresses
-│       └── structs.rs          # Struct initialization and field-offset helpers
+│       └── place.rs            # Resolving, reading, and writing lvalues
 │
 ├── memory/                     # Runtime memory model
 │   ├── mod.rs                  # sizeof, pointer arithmetic helpers
 │   ├── stack.rs                # Call frames and local variables
-│   ├── heap.rs                 # First-fit heap allocator
+│   ├── heap.rs                 # Heap allocator
 │   └── value.rs                # Value enum (Int, Char, Pointer, Struct, …)
 │
 ├── snapshot/                   # Time-travel debugging
@@ -170,16 +195,16 @@ Executes the AST with:
 
 The interpreter code is split across focused submodules: `engine.rs` owns the core
 loop and public API; operator evaluation lives under `ops/`; loop control flow in
-`loops.rs`; jump-style control flow (`return`, `switch`) in `jumps.rs`; and heap
-serialization in `heap_serial.rs`.
+`loops.rs`; jump-style control flow (`return`, `switch`) in `jumps.rs`; and
+conversion between values and bytes in `encoding.rs`.
 
 ### Memory Model
 
 - **Stack**: Local variables, function parameters, return addresses
-  - Address space: `0x0000_0004` and up (sequential variable IDs per frame)
+  - Address space: `0x0000_0004` and up; addresses are never reused
 - **Heap**: Dynamic allocations via `malloc`
   - Address space: `0x7fff_0000` and up
-  - First-fit allocation strategy
+  - Addresses are never reused, and gaps between blocks catch overruns
 
 The two regions occupy non-overlapping address ranges so the TUI can distinguish stack and heap pointers without type annotation, and pointer arithmetic can be range-checked cheaply.
 
@@ -199,7 +224,7 @@ This enables stepping backward through execution to any previous point.
 Recent optimizations include:
 
 - **Inline Hints**: Hot-path functions marked with `#[inline]`
-- **Field Caching**: Struct field offsets cached to avoid recomputation
+- **Copy-on-Write Snapshots**: Steps share every stack frame and heap block that did not change
 - **Fast Hashing**: `FxHashMap` used for non-cryptographic hashing needs
 
 ## Development
@@ -239,7 +264,8 @@ cargo check
 
 This is NOT a production C interpreter:
 
-- Subset of C (no preprocessor, typedefs, unions, enums, function pointers)
+- Subset of C (no floating-point or other integer types, typedefs, unions, enums, or function pointers)
+- Only constant macros; `#include` and conditional directives are ignored
 - No optimization or JIT compilation
 - Limited standard library (only built-in functions)
 - No file I/O or external system interaction

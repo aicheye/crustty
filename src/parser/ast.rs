@@ -4,6 +4,8 @@
 //! [`AstNode`] is the central enum covering both statements and expressions;
 //! [`Program`] is the top-level container returned by the parse phase.
 
+use std::fmt;
+
 /// Unique identifier for AST nodes, used for tracking execution position
 pub type NodeId = usize;
 
@@ -36,7 +38,9 @@ pub struct Type {
     pub base: BaseType,
     pub is_const: bool,
     pub pointer_depth: usize, // 0 = not pointer, 1 = *, 2 = **, etc.
-    pub array_dims: Vec<Option<usize>>, // None for unsized dimension (function params)
+    /// Array dimensions, outermost first. A leading `None` is a pointer to the
+    /// remaining dimensions, e.g. `[None, Some(3)]` is `int (*)[3]`.
+    pub array_dims: Vec<Option<usize>>,
 }
 
 impl Type {
@@ -77,6 +81,88 @@ impl Type {
             array_dims: self.array_dims[1..].to_vec(),
         }
     }
+
+    /// True for arrays with storage (`int a[3]`), false for pointers to arrays.
+    pub fn is_array(&self) -> bool {
+        matches!(self.array_dims.first(), Some(Some(_)))
+    }
+
+    /// True for `T *` and for pointers to arrays.
+    pub fn is_pointer(&self) -> bool {
+        match self.array_dims.first() {
+            Some(dim) => dim.is_none(),
+            None => self.pointer_depth > 0,
+        }
+    }
+
+    /// True for a struct held by value.
+    pub fn is_struct(&self) -> bool {
+        self.array_dims.is_empty()
+            && self.pointer_depth == 0
+            && matches!(self.base, BaseType::Struct(_))
+    }
+
+    /// Array-to-pointer conversion. Other types are returned unchanged.
+    pub fn decay(mut self) -> Self {
+        match self.array_dims.len() {
+            0 => {}
+            1 => {
+                self.array_dims.clear();
+                self.pointer_depth += 1;
+            }
+            _ => self.array_dims[0] = None,
+        }
+        self
+    }
+
+    /// The type obtained by dereferencing, or `None` for non-pointers.
+    pub fn pointee(&self) -> Option<Self> {
+        if !self.array_dims.is_empty() {
+            return Some(self.element_type());
+        }
+        (self.pointer_depth > 0).then(|| Type {
+            pointer_depth: self.pointer_depth - 1,
+            ..self.clone()
+        })
+    }
+
+    /// The type of `&x` for an `x` of this type.
+    pub fn address_of(mut self) -> Self {
+        if self.array_dims.is_empty() {
+            self.pointer_depth += 1;
+        } else {
+            self.array_dims.insert(0, None);
+        }
+        self
+    }
+
+    /// True if objects of this type cannot be assigned. `const int *p` is
+    /// assignable because the qualifier applies to the pointee.
+    pub fn is_read_only(&self) -> bool {
+        self.is_const && self.pointer_depth == 0 && !self.is_pointer()
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_const {
+            write!(f, "const ")?;
+        }
+        match &self.base {
+            BaseType::Int => write!(f, "int")?,
+            BaseType::Char => write!(f, "char")?,
+            BaseType::Void => write!(f, "void")?,
+            BaseType::Struct(name) => write!(f, "struct {}", name)?,
+        }
+        write!(f, "{}", "*".repeat(self.pointer_depth))?;
+        for dim in &self.array_dims {
+            match dim {
+                Some(size) => write!(f, "[{}]", size)?,
+                None => write!(f, "[]")?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Binary operators
@@ -110,6 +196,32 @@ pub enum BinOp {
     MulAssign,
     DivAssign,
     ModAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    // Sequencing
+    Comma,
+}
+
+impl BinOp {
+    /// The arithmetic operator behind a compound assignment (`+=` -> `+`).
+    pub fn compound_base(&self) -> Option<BinOp> {
+        Some(match self {
+            BinOp::AddAssign => BinOp::Add,
+            BinOp::SubAssign => BinOp::Sub,
+            BinOp::MulAssign => BinOp::Mul,
+            BinOp::DivAssign => BinOp::Div,
+            BinOp::ModAssign => BinOp::Mod,
+            BinOp::BitAndAssign => BinOp::BitAnd,
+            BinOp::BitOrAssign => BinOp::BitOr,
+            BinOp::BitXorAssign => BinOp::BitXor,
+            BinOp::ShlAssign => BinOp::BitShl,
+            BinOp::ShrAssign => BinOp::BitShr,
+            _ => return None,
+        })
+    }
 }
 
 /// Unary operators
@@ -185,6 +297,11 @@ pub enum AstNode {
         init: Option<Box<AstNode>>,
         location: SourceLocation,
     },
+    /// Several declarators in one declaration: `int a = 1, *p;`
+    Declarations {
+        decls: Vec<AstNode>,
+        location: SourceLocation,
+    },
     Assignment {
         lhs: Box<AstNode>,
         rhs: Box<AstNode>,
@@ -255,6 +372,11 @@ pub enum AstNode {
     IntLiteral(i32, SourceLocation),
     CharLiteral(i8, SourceLocation),
     StringLiteral(String, SourceLocation),
+    /// Brace initializer: `{1, 2, 3}`
+    InitList {
+        items: Vec<AstNode>,
+        location: SourceLocation,
+    },
     Null {
         location: SourceLocation,
     },
@@ -318,6 +440,8 @@ impl AstNode {
             AstNode::FunctionDef { location, .. } => location,
             AstNode::StructDef { location, .. } => location,
             AstNode::VarDecl { location, .. } => location,
+            AstNode::Declarations { location, .. } => location,
+            AstNode::InitList { location, .. } => location,
             AstNode::Assignment { location, .. } => location,
             AstNode::CompoundAssignment { location, .. } => location,
             AstNode::Return { location, .. } => location,
@@ -354,7 +478,7 @@ impl AstNode {
 /// Top-level program structure
 #[derive(Debug, Clone, Default)]
 pub struct Program {
-    pub nodes: Vec<AstNode>, // All top-level declarations (FunctionDef, StructDef)
+    pub nodes: Vec<AstNode>, // FunctionDef, StructDef, and VarDecl (globals)
 }
 
 impl Program {

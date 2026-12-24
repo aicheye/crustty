@@ -16,15 +16,17 @@
 //!
 //! # Control Flow
 //!
-//! - Loop constructs set `break_encountered` and `continue_encountered` flags
-//! - Return statements set `return_value` and signal function exit
+//! - `break`, `continue`, `return`, and `goto` set `control_flow`, and each
+//!   enclosing construct either handles it or lets it propagate
+//! - `goto` can target any label in the same block or an enclosing one
 //! - Switch statements support fallthrough behavior matching C semantics
 
+use crate::interpreter::encoding::default_value;
 use crate::interpreter::engine::{ControlFlow, Interpreter};
 use crate::interpreter::errors::RuntimeError;
-use crate::memory::{sizeof_type, value::Value};
+use crate::memory::{sizeof_type, stack::InitState, value::Value};
 use crate::parser::ast::*;
-use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 impl Interpreter {
     /// Verify that `ty` is a *complete* type — every struct it names (directly
@@ -89,6 +91,39 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Execute a statement list, resolving any `goto` whose label is in it.
+    /// Other control flow is left in `self.control_flow` for the caller.
+    pub(crate) fn execute_statements(
+        &mut self,
+        stmts: &[AstNode],
+    ) -> Result<(), RuntimeError> {
+        let mut next = 0;
+        while let Some(stmt) = stmts.get(next) {
+            let needs_snapshot = self.execute_statement(stmt)?;
+            next += 1;
+
+            if let ControlFlow::Goto(target) = &self.control_flow {
+                let label = stmts.iter().position(|s| {
+                    matches!(s, AstNode::Label { name, .. } if name == target)
+                });
+                match label {
+                    Some(index) => {
+                        next = index;
+                        self.control_flow = ControlFlow::Normal;
+                    }
+                    None => return Ok(()),
+                }
+            }
+            if self.should_exit_block() {
+                return Ok(());
+            }
+            if needs_snapshot {
+                self.take_snapshot()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute_var_decl(
         &mut self,
         name: &str,
@@ -96,195 +131,99 @@ impl Interpreter {
         init: Option<&AstNode>,
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
-        // Check that we have a stack frame
-        if self.stack.current_frame().is_none() {
-            return Err(RuntimeError::NoStackFrame { location });
-        }
-
         // Reject declarations of incomplete types (unknown or self-referential
         // structs) before we try to size them.
         self.ensure_type_complete(var_type, location)?;
 
-        // Determine initialization state and value
-        let (init_state, value) = if let Some(init_expr) = init {
-            // Evaluate the initializer
-            let val = self.evaluate_expr(init_expr)?;
-            // Coerce the value to match the declared type
-            let coerced_val =
-                self.coerce_value_to_type(val, var_type, location)?;
-            (
-                crate::memory::stack::InitState::Initialized,
-                Some(coerced_val),
-            )
-        } else {
-            // No initializer
-            // Check if this is an array type first
-            if !var_type.array_dims.is_empty() {
-                // Initialize array with uninitialized values
-                let size = var_type.array_dims[0].unwrap_or(0);
-                let default_element = Value::Uninitialized;
-                let elements: Vec<Value> =
-                    (0..size).map(|_| default_element.clone()).collect();
-                (
-                    crate::memory::stack::InitState::Uninitialized,
-                    Some(Value::Array(elements)),
-                )
-            } else {
-                // For structs, create a default struct value with all fields initialized
-                match &var_type.base {
-                    BaseType::Struct(_struct_name) => {
-                        // Helper function to create default value for a type
-                        fn create_default_value(
-                            type_: &Type,
-                            struct_defs: &FxHashMap<String, StructDef>,
-                        ) -> Value {
-                            if !type_.array_dims.is_empty() {
-                                let size = type_.array_dims[0].unwrap_or(0);
-                                let element_type = type_.element_type();
-                                let default_element = create_default_value(
-                                    &element_type,
-                                    struct_defs,
-                                );
-                                let elements: Vec<Value> = (0..size)
-                                    .map(|_| default_element.clone())
-                                    .collect();
-                                return Value::Array(elements);
-                            }
+        self.check_variable_size(var_type, location)?;
 
-                            if type_.pointer_depth > 0 {
-                                return Value::Pointer(0); // Null pointer
-                            }
+        if var_type.array_dims.first() == Some(&None) {
+            // `int a[] = {1, 2}`: the initializer decides the size
+            let Some(init) = init else {
+                return Err(RuntimeError::UnsupportedOperation {
+                    message: format!(
+                        "Array '{}' needs a size or an initializer",
+                        name
+                    ),
+                    location,
+                });
+            };
+            let (value, ty) =
+                self.evaluate_initializer(init, var_type, location)?;
+            return self.declare_local(name, &ty, value, location);
+        }
 
-                            match &type_.base {
-                                BaseType::Int => Value::Int(0),
-                                BaseType::Char => Value::Char(0),
-                                BaseType::Void => Value::Uninitialized,
-                                BaseType::Struct(name) => {
-                                    let mut fields = FxHashMap::default();
-                                    if let Some(def) = struct_defs.get(name) {
-                                        for field in &def.fields {
-                                            fields.insert(
-                                                field.name.clone(),
-                                                create_default_value(
-                                                    &field.field_type,
-                                                    struct_defs,
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    Value::Struct(fields)
-                                }
-                            }
-                        }
+        // Globals start zeroed, locals start uninitialized
+        let default =
+            default_value(var_type, self.in_globals(), &self.struct_defs);
+        self.declare_local(name, var_type, default, location)?;
 
-                        let default_struct =
-                            create_default_value(var_type, &self.struct_defs);
-
-                        // Mark as initialized
-                        (
-                            crate::memory::stack::InitState::Initialized,
-                            Some(default_struct),
-                        )
-                    }
-                    _ => {
-                        // For other types, leave uninitialized
-                        (crate::memory::stack::InitState::Uninitialized, None)
-                    }
-                }
+        // The name is already in scope in its own initializer, which allows
+        // `T *p = malloc(sizeof *p)`
+        if let Some(init) = init {
+            let (value, _) =
+                self.evaluate_initializer(init, var_type, location)?;
+            self.note_pointer_type(&value, var_type);
+            let frame = self.stack.current_frame_mut();
+            if let Some(var) = frame.and_then(|f| f.get_var_mut(name)) {
+                var.init_state = InitState::of(&value);
+                var.value = value;
             }
-        };
+        }
+        Ok(())
+    }
 
-        // Allocate a virtual address for this variable
+    fn check_variable_size(
+        &self,
+        ty: &Type,
+        location: SourceLocation,
+    ) -> Result<(), RuntimeError> {
+        let limit = crate::interpreter::constants::MAX_VARIABLE_SIZE;
+        if sizeof_type(ty, &self.struct_defs) <= limit {
+            return Ok(());
+        }
+        Err(RuntimeError::UnsupportedOperation {
+            message: format!("Variable is larger than {} bytes", limit),
+            location,
+        })
+    }
+
+    /// Give a variable an address and add it to the current frame.
+    pub(crate) fn declare_local(
+        &mut self,
+        name: &str,
+        var_type: &Type,
+        value: Value,
+        location: SourceLocation,
+    ) -> Result<(), RuntimeError> {
+        use crate::interpreter::constants::STACK_VAR_GAP;
+
         let address = self.next_stack_address;
-        let var_size = sizeof_type(var_type, &self.struct_defs) as u64;
-        self.next_stack_address += var_size;
+        let size = sizeof_type(var_type, &self.struct_defs) as u64;
+        self.next_stack_address =
+            (address + size).next_multiple_of(STACK_VAR_GAP) + STACK_VAR_GAP;
 
-        // Store in address map
-        let frame_depth = self.stack.depth() - 1;
-        self.stack_address_map
-            .insert(address, (frame_depth, name.to_string()));
+        self.note_pointer_type(&value, var_type);
 
-        // Now declare the variable
-        let frame = self.stack.current_frame_mut().unwrap();
+        let depth = self.stack.depth();
+        let frame = self
+            .stack
+            .current_frame_mut()
+            .ok_or(RuntimeError::NoStackFrame { location })?;
+        let init_state = InitState::of(&value);
         frame.declare_var(
             name.to_string(),
             var_type.clone(),
             init_state,
             address,
         );
-
-        // Set the value if we have one
-        if let Some(val) = value {
-            let var = frame.get_var_mut(name).unwrap();
-            var.value = val.clone();
-
-            // If this is a pointer variable with an initializer, track its type
-            if var_type.pointer_depth > 0 {
-                if let Some(addr) = val.as_pointer() {
-                    if addr != 0 {
-                        let pointed_to_type = Type {
-                            base: var_type.base.clone(),
-                            is_const: var_type.is_const,
-                            pointer_depth: var_type.pointer_depth - 1,
-                            array_dims: var_type.array_dims.clone(),
-                        };
-                        self.pointer_types.insert(addr, pointed_to_type);
-                    }
-                }
-            }
+        if let Some(var) = frame.get_var_mut(name) {
+            var.value = value;
         }
 
+        Arc::make_mut(&mut self.stack_address_map)
+            .insert(address, (depth - 1, name.to_string()));
         Ok(())
-    }
-
-    pub(crate) fn execute_assignment(
-        &mut self,
-        lhs: &AstNode,
-        rhs: &AstNode,
-        location: SourceLocation,
-    ) -> Result<(), RuntimeError> {
-        let value = self.evaluate_expr(rhs)?;
-        self.assign_to_lvalue(lhs, value, location)
-    }
-
-    pub(crate) fn execute_compound_assignment(
-        &mut self,
-        lhs: &AstNode,
-        op: &BinOp,
-        rhs: &AstNode,
-        location: SourceLocation,
-    ) -> Result<(), RuntimeError> {
-        let rhs_val = self.evaluate_expr(rhs)?;
-        let lhs_val = self.evaluate_expr(lhs)?;
-
-        let result_val = match op {
-            BinOp::AddAssign => {
-                self.checked_add_values(&lhs_val, &rhs_val, location)?
-            }
-            BinOp::SubAssign => {
-                self.checked_sub_values(&lhs_val, &rhs_val, location)?
-            }
-            BinOp::MulAssign => {
-                self.checked_mul_values(&lhs_val, &rhs_val, location)?
-            }
-            BinOp::DivAssign => {
-                self.checked_div_values(&lhs_val, &rhs_val, location)?
-            }
-            BinOp::ModAssign => {
-                self.checked_mod_values(&lhs_val, &rhs_val, location)?
-            }
-            _ => {
-                return Err(RuntimeError::UnsupportedOperation {
-                    message: format!(
-                        "Unsupported compound assignment operator: {:?}",
-                        op
-                    ),
-                    location,
-                });
-            }
-        };
-
-        self.assign_to_lvalue(lhs, result_val, location)
     }
 
     fn execute_branch(
@@ -292,17 +231,7 @@ impl Interpreter {
         stmts: &[AstNode],
     ) -> Result<(), RuntimeError> {
         self.enter_scope();
-        for stmt in stmts {
-            let needs_snapshot = self.execute_statement(stmt)?;
-            if self.should_exit_block() {
-                self.exit_scope();
-                return Ok(());
-            }
-
-            if needs_snapshot {
-                self.take_snapshot()?;
-            }
-        }
+        self.execute_statements(stmts)?;
         self.exit_scope();
         Ok(())
     }
@@ -334,13 +263,13 @@ impl Interpreter {
         args: &[AstNode],
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
-        match name {
-            "printf" => self.builtin_printf(args, location),
-            "scanf" => self.builtin_scanf(args, location),
-            "malloc" => self.builtin_malloc(args, location),
-            "free" => self.builtin_free(args, location),
-            _ => self.call_user_function(name, args, location),
+        // A program's own function takes priority over a built-in
+        if !self.function_defs.contains_key(name) {
+            if let Some(result) = self.call_builtin(name, args, location) {
+                return result;
+            }
         }
+        self.call_user_function(name, args, location)
     }
 
     pub(crate) fn call_user_function(
@@ -386,24 +315,11 @@ impl Interpreter {
         self.execution_depth += 1;
         self.stack.push_frame(name.to_string(), Some(location));
 
-        for (param, value) in func_def.params.iter().zip(arg_values.iter()) {
-            let address = self.next_stack_address;
-            self.next_stack_address += 1;
-
-            let frame_depth = self.stack.depth() - 1;
-            self.stack_address_map
-                .insert(address, (frame_depth, param.name.clone()));
-
-            let frame = self.stack.current_frame_mut().unwrap();
-            frame.declare_var(
-                param.name.clone(),
-                param.param_type.clone(),
-                crate::memory::stack::InitState::Initialized,
-                address,
-            );
-
-            let var = frame.get_var_mut(&param.name).unwrap();
-            var.value = value.clone();
+        let frame_start = self.next_stack_address;
+        for (param, value) in func_def.params.iter().zip(arg_values) {
+            let ty = &param.param_type;
+            let value = self.coerce_value_to_type(value, ty, location)?;
+            self.declare_local(&param.name, ty, value, location)?;
         }
 
         let saved_control_flow = self.control_flow.clone();
@@ -413,33 +329,41 @@ impl Interpreter {
 
         self.snapshot_at(func_def.location)?;
 
-        for stmt in &func_def.body {
-            let needs_snapshot = self.execute_statement(stmt)?;
-            if !matches!(self.control_flow, ControlFlow::Normal) {
-                break;
-            }
-            if needs_snapshot {
-                self.take_snapshot()?;
-            }
-        }
+        self.execute_statements(&func_def.body)?;
 
-        // Check for unresolved goto target (label not found in function)
-        if let ControlFlow::Goto(ref label) = self.control_flow {
-            let err = RuntimeError::UndefinedVariable {
-                name: format!("label '{}'", label),
-                location,
-            };
-            self.control_flow = ControlFlow::Normal;
-            return Err(err);
-        }
+        self.check_goto_resolved()?;
 
-        let return_val = self.return_value.clone().unwrap_or(Value::Int(0));
+        let return_type = &func_def.return_type;
+        let return_val = match self.return_value.take() {
+            Some(value) => value,
+            None if return_type.base == BaseType::Void
+                && !return_type.is_pointer() =>
+            {
+                Value::Uninitialized
+            }
+            // Falling off the end of a non-void function
+            None => default_value(return_type, true, &self.struct_defs),
+        };
         self.stack.pop_frame();
+        self.forget_addresses_from(frame_start);
         self.execution_depth -= 1;
         self.control_flow = saved_control_flow;
         self.return_value = saved_return_value;
         self.current_location = location;
 
         Ok(return_val)
+    }
+
+    /// Fail if a `goto` left the function body without finding its label.
+    pub(crate) fn check_goto_resolved(&mut self) -> Result<(), RuntimeError> {
+        if let ControlFlow::Goto(label) = &self.control_flow {
+            let err = RuntimeError::UndefinedVariable {
+                name: format!("label '{}'", label),
+                location: self.current_location,
+            };
+            self.control_flow = ControlFlow::Normal;
+            return Err(err);
+        }
+        Ok(())
     }
 }

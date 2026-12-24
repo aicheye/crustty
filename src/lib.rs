@@ -17,7 +17,7 @@
 //! 3. [`memory`] — the in-process memory model: tagged [`memory::value::Value`]
 //!    variants stored in a virtual [`memory::stack::Stack`] and
 //!    [`memory::heap::Heap`].
-//! 4. [`snapshot`] — snapshot ring with configurable memory limit and a
+//! 4. [`snapshot`] — snapshot history with configurable memory limit and a
 //!    [`snapshot::MockTerminal`] that records `printf` output.
 //! 5. [`ui`] — ratatui-based TUI; not part of the stable library API.
 //!
@@ -25,8 +25,9 @@
 //!
 //! Types: `int`, `char`, `void`, structs, pointers, fixed-size arrays.
 //! Control flow: `if/else`, `while`, `for`, `do-while`, `switch/case`,
-//! `break`, `continue`, forward `goto`, `return`.
-//! Built-ins: `printf`, `scanf`, `malloc`, `free`, `sizeof`.
+//! `break`, `continue`, `goto`, `return`.
+//! Built-ins: `printf`, `scanf`, `malloc`, `free`, `sizeof`, and common string
+//! functions; see [`interpreter::builtins`].
 
 pub mod interpreter;
 pub mod memory;

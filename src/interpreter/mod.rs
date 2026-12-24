@@ -8,8 +8,10 @@
 //! - [`engine`]: Core interpreter struct, initialization, execution loop, and snapshot management
 //! - [`statements`]: Statement execution (if, while, for, switch, return, variable declarations)
 //! - [`expressions`]: Expression evaluation, operators, and arithmetic
-//! - [`builtins`]: Built-in function implementations (printf, malloc, free)
-//! - [`ops::assign`]: Memory operations, assignments, heap serialization, struct field access
+//! - `initializers`: Variable initializers, including brace lists
+//! - [`builtins`]: Built-in function implementations (printf, malloc, strlen, ...)
+//! - [`ops::place`]: Resolving, reading, and writing memory
+//! - `encoding`: Conversion between values and bytes
 //! - [`type_system`]: Type inference for expressions and type compatibility
 //! - [`errors`]: Comprehensive runtime error types
 //! - [`constants`]: Interpreter constants (address spaces, size limits)
@@ -46,7 +48,7 @@
 //!
 //! - **Stack**: Automatic memory for local variables, function parameters, and return addresses
 //! - **Heap**: Dynamic memory allocated via `malloc()` and freed via `free()`
-//! - **Address Space**: Stack grows from `0x7fff_0000`, heap grows from `0x0000_1000`
+//! - **Address Space**: Stack grows up from `0x0000_0004`, heap grows up from `0x7fff_0000`
 //!
 //! # Time-Travel Debugging
 //!
@@ -57,10 +59,12 @@
 
 pub mod builtins;
 pub mod constants;
+mod encoding;
 pub mod engine;
 pub mod errors;
 pub mod expressions;
-pub mod heap_serial;
+mod format;
+mod initializers;
 pub mod jumps;
 pub mod loops;
 pub mod ops;

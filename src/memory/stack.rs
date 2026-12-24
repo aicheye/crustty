@@ -17,6 +17,8 @@
 use super::value::Value;
 use crate::parser::ast::{SourceLocation, Type};
 use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::Arc;
 
 /// Initialization state tracking for variables
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +29,45 @@ pub enum InitState {
 }
 
 impl InitState {
+    /// Compute the initialization state of a value from its contents.
+    pub fn of(value: &Value) -> Self {
+        fn all_uninit(state: &InitState) -> bool {
+            matches!(state, InitState::Uninitialized)
+        }
+
+        match value {
+            Value::Uninitialized => InitState::Uninitialized,
+            Value::Struct(fields) => {
+                let map: HashMap<String, InitState> = fields
+                    .iter()
+                    .map(|(name, v)| (name.clone(), InitState::of(v)))
+                    .collect();
+                if map.values().all(InitState::is_initialized) {
+                    InitState::Initialized
+                } else if map.values().all(all_uninit) {
+                    InitState::Uninitialized
+                } else {
+                    InitState::PartiallyInitialized(map)
+                }
+            }
+            Value::Array(elements) => {
+                let (mut any_init, mut any_uninit) = (false, false);
+                for state in elements.iter().map(InitState::of) {
+                    any_init |= !all_uninit(&state);
+                    any_uninit |= !state.is_initialized();
+                }
+                match (any_init, any_uninit) {
+                    (_, false) => InitState::Initialized,
+                    (false, true) => InitState::Uninitialized,
+                    (true, true) => {
+                        InitState::PartiallyInitialized(HashMap::new())
+                    }
+                }
+            }
+            _ => InitState::Initialized,
+        }
+    }
+
     /// Check if fully initialized
     pub fn is_initialized(&self) -> bool {
         matches!(self, InitState::Initialized)
@@ -90,7 +131,7 @@ impl LocalVar {
         LocalVar {
             value: Value::Uninitialized,
             var_type: var_type.clone(),
-            is_const: var_type.is_const,
+            is_const: var_type.is_read_only(),
             init_state,
             address,
         }
@@ -167,6 +208,14 @@ impl StackFrame {
 
         // Handle scoping if we are in a nested scope
         if let Some(scope) = self.scope_stack.last_mut() {
+            // A backward goto can run the same declaration twice in one scope
+            let redeclared = scope.declared.contains(&name)
+                || scope.shadowed.iter().any(|(n, _)| *n == name);
+            if redeclared {
+                self.locals.insert(name, new_var);
+                return;
+            }
+
             if let Some(old_var) = self.locals.insert(name.clone(), new_var) {
                 // If variable existed, track it as shadowed
                 scope.shadowed.push((name, old_var));
@@ -194,12 +243,73 @@ impl StackFrame {
     pub fn get_var_mut(&mut self, name: &str) -> Option<&mut LocalVar> {
         self.locals.get_mut(name)
     }
+
+    /// Get the variable stored at `address`, even if an inner scope shadows it
+    pub fn var_at(&self, name: &str, address: u64) -> Option<&LocalVar> {
+        self.locals
+            .get(name)
+            .into_iter()
+            .chain(self.shadowed().filter(|(n, _)| n == name).map(|(_, v)| v))
+            .find(|var| var.address == address)
+    }
+
+    /// Mutable version of [`StackFrame::var_at`]
+    pub fn var_at_mut(
+        &mut self,
+        name: &str,
+        address: u64,
+    ) -> Option<&mut LocalVar> {
+        self.locals
+            .get_mut(name)
+            .into_iter()
+            .chain(
+                self.scope_stack
+                    .iter_mut()
+                    .flat_map(|scope| &mut scope.shadowed)
+                    .filter(|(n, _)| n == name)
+                    .map(|(_, v)| v),
+            )
+            .find(|var| var.address == address)
+    }
+
+    fn shadowed(&self) -> impl Iterator<Item = &(String, LocalVar)> {
+        self.scope_stack.iter().flat_map(|scope| &scope.shadowed)
+    }
+
+    /// Approximate memory used by this frame, in bytes
+    pub fn estimated_size(&self) -> usize {
+        // The map allocates at least 4 slots and fills at most 7/8 of them
+        const SLOT: usize = size_of::<(String, LocalVar)>() + 1;
+        // Two short name strings, with allocator overhead
+        const NAMES: usize = 64;
+
+        let slots = (self.locals.capacity() * 8 / 7).max(4);
+        let vars = self
+            .locals
+            .values()
+            .chain(self.shadowed().map(|(_, var)| var))
+            .map(|var| NAMES + var.value.heap_size())
+            .sum::<usize>();
+        let scopes = self
+            .scope_stack
+            .iter()
+            .map(|scope| {
+                size_of::<ScopeData>()
+                    + scope.declared.len() * NAMES
+                    + scope.shadowed.len() * SLOT
+            })
+            .sum::<usize>();
+        size_of::<StackFrame>() + slots * SLOT + vars + scopes
+    }
 }
 
 /// The call stack
+///
+/// Frames are copy-on-write: cloning the stack for a snapshot shares every
+/// frame, and a frame is copied only when it is next modified.
 #[derive(Debug, Clone)]
 pub struct Stack {
-    frames: Vec<StackFrame>,
+    frames: Vec<Arc<StackFrame>>,
 }
 
 impl Stack {
@@ -214,26 +324,26 @@ impl Stack {
         return_location: Option<SourceLocation>,
     ) {
         self.frames
-            .push(StackFrame::new(function_name, return_location));
+            .push(Arc::new(StackFrame::new(function_name, return_location)));
     }
 
     /// Pop the top stack frame
-    pub fn pop_frame(&mut self) -> Option<StackFrame> {
+    pub fn pop_frame(&mut self) -> Option<Arc<StackFrame>> {
         self.frames.pop()
     }
 
     /// Get the current (top) frame
     pub fn current_frame(&self) -> Option<&StackFrame> {
-        self.frames.last()
+        self.frames.last().map(Arc::as_ref)
     }
 
     /// Get a mutable reference to the current frame
     pub fn current_frame_mut(&mut self) -> Option<&mut StackFrame> {
-        self.frames.last_mut()
+        self.frames.last_mut().map(Arc::make_mut)
     }
 
     /// Get all frames (for UI display)
-    pub fn frames(&self) -> &[StackFrame] {
+    pub fn frames(&self) -> &[Arc<StackFrame>] {
         &self.frames
     }
 
@@ -249,7 +359,7 @@ impl Stack {
 
     /// Get a mutable reference to a specific frame by index
     pub fn frame_mut(&mut self, index: usize) -> Option<&mut StackFrame> {
-        self.frames.get_mut(index)
+        self.frames.get_mut(index).map(Arc::make_mut)
     }
 }
 
