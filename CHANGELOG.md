@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 ### Added
 
@@ -19,6 +19,10 @@
 - Large arrays and heap blocks are shown in full, not only the first 1000 rows
 - A screen with many heap blocks or function calls draws in under 2 ms; it took
   about 90 ms
+- Release downloads are named by version and target, such as
+  `crustty-v1.2.0-x86_64-unknown-linux-gnu.tar.gz`
+- For users of the Rust library: the scroll state types of the panes are now one
+  `ScrollState`, and the render data of the stack and heap panes has other fields
 
 ## 1.1.0
 
