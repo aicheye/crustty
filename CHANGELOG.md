@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `typedef`, `enum`, macros with arguments, and `#undef`
+- `goto` into a nested block
+- Struct definitions inside functions, without a name, or with variables
+- `--no-ui` prints the output and any error without opening the screen
+- `w` saves a run to a file, and `crustty file.crustty` opens it
+- `PgUp`, `PgDn`, `Home`, and `End` scroll the selected pane
+- The Heap Memory pane highlights the bytes that the last step changed
+
+### Changed
+
+- Assigning or passing a pointer or struct of another type is an error
+- `malloc(0)` and `calloc(0, n)` return a block of 0 bytes, as gcc does
+- Large arrays and heap blocks are shown in full, not only the first 1000 rows
+- A screen with many heap blocks or function calls draws in under 2 ms; it took
+  about 90 ms
+
 ## 1.1.0
 
 ### Added

@@ -19,6 +19,7 @@
 
 use crate::parser::ast::*;
 use crate::parser::lexer::{LexError, Lexer, Token};
+use crate::parser::symbols::SymbolTable;
 use std::fmt;
 
 /// Parser error type
@@ -55,6 +56,10 @@ pub struct Parser {
     pub(crate) position: usize,
     /// Location of the name in the most recently parsed declarator
     pub(crate) previous_name_location: SourceLocation,
+    /// Typedefs and enum constants in scope
+    pub(crate) symbols: SymbolTable,
+    /// Structs defined so far that are not yet in the program
+    pub(crate) new_structs: Vec<AstNode>,
 }
 
 impl Parser {
@@ -65,6 +70,8 @@ impl Parser {
             tokens,
             position: 0,
             previous_name_location: SourceLocation::new(1, 1),
+            symbols: SymbolTable::new(),
+            new_structs: Vec::new(),
         })
     }
 
@@ -81,15 +88,33 @@ impl Parser {
 
     // ===== Helper methods =====
 
-    pub(crate) fn is_type_keyword(&self) -> bool {
-        matches!(
-            self.peek_token(),
+    /// True if a type starts at the current token.
+    pub(crate) fn is_type_start(&self) -> bool {
+        self.starts_type(self.peek())
+    }
+
+    pub(crate) fn starts_type(&self, token: &Token) -> bool {
+        match token {
             Token::Int(_)
-                | Token::Char(_)
-                | Token::Void(_)
-                | Token::Struct(_)
-                | Token::Const(_)
-        )
+            | Token::Char(_)
+            | Token::Void(_)
+            | Token::Struct(_)
+            | Token::Enum(_)
+            | Token::Const(_) => true,
+            Token::Ident(name, _) => self.symbols.typedef(name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Run `parse` in a new scope for typedefs and enum constants.
+    pub(crate) fn in_scope<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        self.symbols.enter_scope();
+        let result = parse(self);
+        self.symbols.exit_scope();
+        result
     }
 
     pub(crate) fn match_token(&mut self, token: &Token) -> bool {

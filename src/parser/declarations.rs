@@ -2,7 +2,8 @@
 //!
 //! This module handles parsing of top-level declarations in C programs:
 //!
-//! - Struct definitions: `struct Name { ... }`
+//! - Struct and enum definitions: `struct Name { ... }`, `enum Name { ... }`
+//! - Type names: `typedef type name;`
 //! - Function definitions and prototypes: `type name(params) { ... }`
 //! - Global variables: `type name = init;`
 //! - Type parsing: base types, pointers, arrays
@@ -11,8 +12,10 @@
 //! # Grammar
 //!
 //! ```text
-//! declaration ::= struct_def | function_def | prototype | var_decl
-//! struct_def  ::= "struct" identifier "{" field_list "}"
+//! declaration ::= typedef | type ";" | function_def | prototype | var_decl
+//! typedef     ::= "typedef" base_type declarator ("," declarator)* ";"
+//! struct_type ::= "struct" identifier? "{" field_list "}"
+//! enum_type   ::= "enum" identifier? "{" identifier ("=" constant)? , ... "}"
 //! function_def ::= type identifier "(" params ")" "{" statements "}"
 //! type        ::= base_type pointer* array_dims*
 //! declarator  ::= pointer* identifier array_dims*
@@ -23,6 +26,10 @@
 use crate::parser::ast::*;
 use crate::parser::lexer::Token;
 use crate::parser::parse::{ParseError, Parser};
+use crate::parser::symbols::Symbol;
+
+/// Start of the internal name of a struct that has neither a tag nor a typedef.
+const UNNAMED_STRUCT: &str = ":struct <";
 
 impl Parser {
     /// Parse a top-level declaration and append the resulting nodes.
@@ -33,62 +40,210 @@ impl Parser {
         &mut self,
         nodes: &mut Vec<AstNode>,
     ) -> Result<(), ParseError> {
-        // `struct Name {` starts a definition; `struct Name` is a type.
-        if matches!(self.peek(), Token::Struct(_))
-            && matches!(self.peek_ahead(2), Some(Token::LBrace(_)))
-        {
-            self.advance(); // consume 'struct'
-            nodes.push(self.parse_struct_definition()?);
-            return Ok(());
+        let result = self.parse_external_declaration();
+        nodes.append(&mut self.new_structs);
+        nodes.extend(result?);
+        Ok(())
+    }
+
+    fn parse_external_declaration(
+        &mut self,
+    ) -> Result<Vec<AstNode>, ParseError> {
+        if self.match_token(&Token::Typedef(self.current_location())) {
+            self.parse_typedef()?;
+            return Ok(Vec::new());
         }
 
         let base = self.parse_base_type()?;
+        // `struct Name { ... };` or `enum { ... };` without a variable
+        if self.match_token(&Token::Semicolon(self.current_location())) {
+            return Ok(Vec::new());
+        }
         let (decl_type, name) = self.parse_declarator(&base)?;
         let loc = self.previous_name_location;
 
         if self.check(&Token::LParen(loc)) {
-            if let Some(function) =
-                self.parse_function_rest(decl_type, name, loc)?
-            {
-                nodes.push(function);
-            }
-            return Ok(());
+            let function = self.parse_function_rest(decl_type, name, loc)?;
+            return Ok(function.into_iter().collect());
         }
 
-        nodes.extend(self.parse_declarators_rest(&base, decl_type, name)?);
-        Ok(())
+        self.parse_declarators_rest(&base, decl_type, name)
     }
 
-    /// Parse struct definition: struct Name { fields };
-    pub(crate) fn parse_struct_definition(
+    /// Parse the rest of `typedef type name, *name;`
+    pub(crate) fn parse_typedef(&mut self) -> Result<(), ParseError> {
+        let structs_before = self.new_structs.len();
+        let mut base = self.parse_base_type()?;
+        loop {
+            let (mut ty, name) = self.parse_declarator(&base)?;
+            let location = self.previous_name_location;
+            if ty.array_dims.first() == Some(&None) {
+                return Err(ParseError {
+                    message: format!("Array type '{}' needs a size", name),
+                    location,
+                });
+            }
+
+            // `typedef struct { ... } Point`: name the struct after the typedef
+            if self.new_structs.len() > structs_before && ty.is_struct() {
+                if let Some(AstNode::StructDef { name: tag, .. }) =
+                    self.new_structs.last_mut()
+                {
+                    let is_unnamed = tag.starts_with(UNNAMED_STRUCT);
+                    if is_unnamed && ty.base == BaseType::Struct(tag.clone()) {
+                        *tag = format!("{UNTAGGED}{name}");
+                        base.base = BaseType::Struct(tag.clone());
+                        ty.base = base.base.clone();
+                    }
+                }
+            }
+
+            self.declare(&name, Symbol::Typedef(ty), location)?;
+            if !self.match_token(&Token::Comma(location)) {
+                break;
+            }
+        }
+        self.expect_semicolon("after typedef")
+    }
+
+    /// Add a name to the current scope.
+    pub(crate) fn declare(
         &mut self,
-    ) -> Result<AstNode, ParseError> {
-        let loc = self.previous_location();
+        name: &str,
+        symbol: Symbol,
+        location: SourceLocation,
+    ) -> Result<(), ParseError> {
+        if self.symbols.declare(name, symbol) {
+            return Ok(());
+        }
+        Err(ParseError {
+            message: format!("'{}' is already defined", name),
+            location,
+        })
+    }
 
-        let name = self.expect_identifier()?;
+    /// Record a struct or enum tag, which may be defined only once.
+    fn define_tag(
+        &mut self,
+        tag: String,
+        location: SourceLocation,
+    ) -> Result<(), ParseError> {
+        let message = format!("'{}' is already defined", tag);
+        if self.symbols.define_tag(tag) {
+            return Ok(());
+        }
+        Err(ParseError { message, location })
+    }
 
-        self.expect_lbrace("after struct name")?;
+    /// Parse the rest of `struct Name`, `struct Name { fields }`, or
+    /// `struct { fields }`.
+    fn parse_struct_type(&mut self) -> Result<BaseType, ParseError> {
+        let location = self.previous_location();
+        let name = if self.check(&Token::LBrace(location)) {
+            format!("{UNNAMED_STRUCT}{}:{}>", location.line, location.column)
+        } else {
+            self.expect_identifier()?
+        };
+        if !self.match_token(&Token::LBrace(location)) {
+            return Ok(BaseType::Struct(name));
+        }
+        if !name.starts_with(UNTAGGED) {
+            self.define_tag(format!("struct {name}"), location)?;
+        }
 
         let mut fields = Vec::new();
-        while !self.check(&Token::RBrace(self.current_location())) {
+        while !self.check(&Token::RBrace(location)) {
             let base = self.parse_base_type()?;
             loop {
                 let (field_type, name) = self.parse_declarator(&base)?;
                 fields.push(Field { name, field_type });
-                if !self.match_token(&Token::Comma(self.current_location())) {
+                if !self.match_token(&Token::Comma(location)) {
                     break;
                 }
             }
             self.expect_semicolon("after struct field")?;
         }
-
         self.expect_rbrace("after struct fields")?;
-        self.expect_semicolon("after struct definition")?;
+        self.expect_after_definition("struct")?;
 
-        Ok(AstNode::StructDef {
-            name,
+        self.new_structs.push(AstNode::StructDef {
+            name: name.clone(),
             fields,
-            location: loc,
+            location,
+        });
+        Ok(BaseType::Struct(name))
+    }
+
+    /// Parse the rest of `enum Name`, `enum Name { A, B = 5 }`, or
+    /// `enum { A, B }`. An enum is an `int`.
+    fn parse_enum_type(&mut self) -> Result<BaseType, ParseError> {
+        let location = self.previous_location();
+        let name = if self.check(&Token::LBrace(location)) {
+            None
+        } else {
+            Some(self.expect_identifier()?)
+        };
+        if !self.match_token(&Token::LBrace(location)) {
+            let tag = format!("enum {}", name.unwrap_or_default());
+            if self.symbols.has_tag(&tag) {
+                return Ok(BaseType::Int);
+            }
+            return Err(ParseError {
+                message: format!("'{}' is not defined", tag),
+                location,
+            });
+        }
+        if let Some(name) = name {
+            self.define_tag(format!("enum {name}"), location)?;
+        }
+
+        let mut next = Some(0);
+        while !self.check(&Token::RBrace(location)) {
+            let name = self.expect_identifier()?;
+            let location = self.previous_location();
+            if self.match_token(&Token::Eq(location)) {
+                next = Some(self.parse_constant("Enum value")?);
+            }
+            let value = next.ok_or_else(|| ParseError {
+                message: format!("Enum value '{}' is too large", name),
+                location,
+            })?;
+            self.declare(&name, Symbol::EnumConstant(value), location)?;
+            next = value.checked_add(1);
+            if !self.match_token(&Token::Comma(location)) {
+                break;
+            }
+        }
+        self.expect_rbrace("after enum values")?;
+        self.expect_after_definition("enum")?;
+        Ok(BaseType::Int)
+    }
+
+    /// Catch the common mistake of leaving out the `;` after `}`.
+    fn expect_after_definition(&self, kind: &str) -> Result<(), ParseError> {
+        match self.peek() {
+            Token::Semicolon(_)
+            | Token::Star(_)
+            | Token::Ident(..)
+            | Token::Const(_) => Ok(()),
+            // `sizeof(struct { ... })`
+            Token::RParen(_) => Ok(()),
+            other => Err(ParseError {
+                message: format!(
+                    "Expected ';' after {kind} definition, found {other}"
+                ),
+                location: self.current_location(),
+            }),
+        }
+    }
+
+    /// Parse an integer expression whose value is known before the program runs.
+    fn parse_constant(&mut self, what: &str) -> Result<i32, ParseError> {
+        let location = self.current_location();
+        let expr = self.parse_ternary()?;
+        const_eval(&expr).ok_or_else(|| ParseError {
+            message: format!("{what} must be a constant integer"),
+            location,
         })
     }
 
@@ -99,32 +254,37 @@ impl Parser {
         name: String,
         location: SourceLocation,
     ) -> Result<Option<AstNode>, ParseError> {
-        self.expect_lparen("after function name")?;
-        let params = self.parse_parameter_list()?;
-        self.expect_rparen("after parameters")?;
+        self.in_scope(|parser| {
+            parser.expect_lparen("after function name")?;
+            let params = parser.parse_parameter_list()?;
+            parser.expect_rparen("after parameters")?;
 
-        if self.match_token(&Token::Semicolon(location)) {
-            return Ok(None);
-        }
+            if parser.match_token(&Token::Semicolon(location)) {
+                return Ok(None);
+            }
 
-        self.expect_lbrace("before function body")?;
-        if params.iter().any(|p| p.name.is_empty()) {
-            return Err(ParseError {
-                message: format!("Unnamed parameter in function '{}'", name),
+            parser.expect_lbrace("before function body")?;
+            if params.iter().any(|p| p.name.is_empty()) {
+                return Err(ParseError {
+                    message: format!(
+                        "Unnamed parameter in function '{}'",
+                        name
+                    ),
+                    location,
+                });
+            }
+
+            let body = parser.parse_block_statements()?;
+            parser.expect_rbrace("after function body")?;
+
+            Ok(Some(AstNode::FunctionDef {
+                name,
+                params,
+                return_type,
+                body,
                 location,
-            });
-        }
-
-        let body = self.parse_block_statements()?;
-        self.expect_rbrace("after function body")?;
-
-        Ok(Some(AstNode::FunctionDef {
-            name,
-            params,
-            return_type,
-            body,
-            location,
-        }))
+            }))
+        })
     }
 
     /// Parse parameter list: (type name, type name, ...)
@@ -148,13 +308,12 @@ impl Parser {
         }
 
         loop {
-            let mut param_type = self.parse_type()?;
-            let name = if matches!(self.peek(), Token::Ident(_, _)) {
-                self.expect_identifier()?
-            } else {
-                String::new()
-            };
-            self.parse_array_dims(&mut param_type)?;
+            let base = self.parse_base_type()?;
+            let (param_type, name) =
+                self.parse_optional_declarator(&base, true)?;
+            if !name.is_empty() {
+                self.symbols.declare(&name, Symbol::Variable);
+            }
             params.push(Param {
                 name,
                 param_type: param_type.decay(),
@@ -174,6 +333,18 @@ impl Parser {
             self.match_token(&Token::Const(self.current_location()));
 
         let loc = self.current_location();
+        if let Token::Ident(name, _) = self.peek() {
+            if let Some(ty) = self.symbols.typedef(name) {
+                let mut ty = ty.clone();
+                self.advance();
+                is_const |= self.match_token(&Token::Const(loc));
+                // `const IntPtr p` makes the pointer constant, not the `int`.
+                // Constant pointers are not enforced.
+                ty.is_const |= is_const && ty.pointer_depth == 0;
+                return Ok(ty);
+            }
+        }
+
         let base = if self.match_token(&Token::Int(loc)) {
             BaseType::Int
         } else if self.match_token(&Token::Char(loc)) {
@@ -181,7 +352,9 @@ impl Parser {
         } else if self.match_token(&Token::Void(loc)) {
             BaseType::Void
         } else if self.match_token(&Token::Struct(loc)) {
-            BaseType::Struct(self.expect_identifier()?)
+            self.parse_struct_type()?
+        } else if self.match_token(&Token::Enum(loc)) {
+            self.parse_enum_type()?
         } else {
             return Err(ParseError {
                 message: format!("Expected type, found {}", self.peek()),
@@ -197,19 +370,10 @@ impl Parser {
         })
     }
 
-    /// Parse `*`s. `const` after a `*` is accepted but not enforced.
-    fn parse_pointers(&mut self, ty: &mut Type) {
-        while self.match_token(&Token::Star(self.current_location())) {
-            ty.pointer_depth += 1;
-            self.match_token(&Token::Const(self.current_location()));
-        }
-    }
-
-    /// Parse type: `[const] base [*]* [[size]]*`
+    /// Parse a type without a name, as in a cast: `[const] base [*]* [[size]]*`
     pub(crate) fn parse_type(&mut self) -> Result<Type, ParseError> {
-        let mut ty = self.parse_base_type()?;
-        self.parse_pointers(&mut ty);
-        self.parse_array_dims(&mut ty)?;
+        let base = self.parse_base_type()?;
+        let (ty, _) = self.parse_optional_declarator(&base, false)?;
         Ok(ty)
     }
 
@@ -218,44 +382,74 @@ impl Parser {
         &mut self,
         base: &Type,
     ) -> Result<(Type, String), ParseError> {
-        let mut ty = base.clone();
-        self.parse_pointers(&mut ty);
-        self.parse_array_dims(&mut ty)?; // `int[5] name`, a CRusTTY extension
-        let name = self.expect_identifier()?;
-        self.previous_name_location = self.previous_location();
-        self.parse_array_dims(&mut ty)?;
+        let (ty, name) = self.parse_optional_declarator(base, true)?;
+        if name.is_empty() {
+            self.expect_identifier()?; // always fails here
+        }
         Ok((ty, name))
     }
 
-    /// Parse `[size]*` and append the dimensions to `ty`.
-    fn parse_array_dims(&mut self, ty: &mut Type) -> Result<(), ParseError> {
+    /// Parse a declarator whose name may be missing, which gives an empty name.
+    fn parse_optional_declarator(
+        &mut self,
+        base: &Type,
+        allow_name: bool,
+    ) -> Result<(Type, String), ParseError> {
+        let mut ty = base.clone();
+        let location = self.current_location();
+        // `const` after a `*` is accepted but not enforced
+        while self.match_token(&Token::Star(location)) {
+            ty.pointer_depth += 1;
+            self.match_token(&Token::Const(location));
+        }
+        if ty.pointer_depth > base.pointer_depth && !base.array_dims.is_empty()
+        {
+            return Err(ParseError {
+                message: format!(
+                    "Pointers to the array type '{}' are not supported",
+                    base
+                ),
+                location,
+            });
+        }
+
+        let mut dims = Vec::new();
+        self.parse_array_dims(&mut dims)?; // `int[5] name`, a CRusTTY extension
+        let mut name = String::new();
+        if allow_name && matches!(self.peek(), Token::Ident(..)) {
+            name = self.expect_identifier()?;
+            self.previous_name_location = self.previous_location();
+            self.parse_array_dims(&mut dims)?;
+        }
+        // An array of an array typedef: its own dimensions come first
+        dims.append(&mut ty.array_dims);
+        ty.array_dims = dims;
+        Ok((ty, name))
+    }
+
+    /// Parse `[size]*` and append the sizes to `dims`.
+    fn parse_array_dims(
+        &mut self,
+        dims: &mut Vec<Option<usize>>,
+    ) -> Result<(), ParseError> {
         while self.match_token(&Token::LBracket(self.current_location())) {
             let loc = self.current_location();
             if self.match_token(&Token::RBracket(loc)) {
-                ty.array_dims.push(None);
+                dims.push(None);
                 continue;
             }
 
-            let size = self.parse_expression()?;
-            match const_eval(&size) {
-                Some(n) if n > 0 => ty.array_dims.push(Some(n as usize)),
-                Some(n) => {
-                    return Err(ParseError {
-                        message: format!(
-                            "Array size must be positive, got {}",
-                            n
-                        ),
-                        location: loc,
-                    });
-                }
-                None => {
-                    return Err(ParseError {
-                        message: "Array size must be a constant integer"
-                            .to_string(),
-                        location: loc,
-                    });
-                }
+            let size = self.parse_constant("Array size")?;
+            if size <= 0 {
+                return Err(ParseError {
+                    message: format!(
+                        "Array size must be positive, got {}",
+                        size
+                    ),
+                    location: loc,
+                });
             }
+            dims.push(Some(size as usize));
             self.expect_token(
                 &Token::RBracket(self.current_location()),
                 "Expected ']' after array size",
@@ -266,7 +460,7 @@ impl Parser {
 }
 
 /// Evaluate a constant integer expression, or `None` if it is not constant.
-fn const_eval(node: &AstNode) -> Option<i32> {
+pub(crate) fn const_eval(node: &AstNode) -> Option<i32> {
     match node {
         AstNode::IntLiteral(n, _) => Some(*n),
         AstNode::CharLiteral(c, _) => Some(*c as i32),
@@ -275,6 +469,11 @@ fn const_eval(node: &AstNode) -> Option<i32> {
             operand,
             ..
         } => const_eval(operand)?.checked_neg(),
+        AstNode::UnaryOp {
+            op: UnOp::BitNot,
+            operand,
+            ..
+        } => Some(!const_eval(operand)?),
         AstNode::BinaryOp {
             op, left, right, ..
         } => {
@@ -285,6 +484,11 @@ fn const_eval(node: &AstNode) -> Option<i32> {
                 BinOp::Mul => a.checked_mul(b),
                 BinOp::Div => a.checked_div(b),
                 BinOp::Mod => a.checked_rem(b),
+                BinOp::BitAnd => Some(a & b),
+                BinOp::BitOr => Some(a | b),
+                BinOp::BitXor => Some(a ^ b),
+                BinOp::BitShl if (0..32).contains(&b) => Some(a << b),
+                BinOp::BitShr if (0..32).contains(&b) => Some(a >> b),
                 _ => None,
             }
         }

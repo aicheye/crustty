@@ -1,6 +1,6 @@
 //! Memory places: resolving, reading, and writing lvalues.
 //!
-//! A [`Place`] is an address plus the *declared* type of what is stored there.
+//! A `Place` is an address plus the *declared* type of what is stored there.
 //! Every read, write, and `&` goes through one, for stack and heap alike, so
 //! nested accesses like `a[i].p->q` need no special cases.
 
@@ -11,7 +11,7 @@ use crate::interpreter::errors::RuntimeError;
 use crate::memory::stack::{InitState, LocalVar};
 use crate::memory::{sizeof_type, value::Value};
 use crate::parser::ast::{
-    AstNode, BaseType, BinOp, SourceLocation, Type, UnOp,
+    struct_label, AstNode, BaseType, BinOp, SourceLocation, Type, UnOp,
 };
 use std::sync::Arc;
 
@@ -223,7 +223,7 @@ impl Interpreter {
             offset += sizeof_type(&field.field_type, &self.struct_defs);
         }
         Err(RuntimeError::MissingStructField {
-            struct_name: name.clone(),
+            struct_name: struct_label(name),
             field_name: member.to_string(),
             location,
         })
@@ -366,6 +366,10 @@ impl Interpreter {
         size: usize,
         location: SourceLocation,
     ) -> Result<Vec<Option<u8>>, RuntimeError> {
+        // No bytes are touched, and a zero-size block contains no address
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         if addr >= HEAP_ADDRESS_START {
             return self
                 .heap
@@ -390,6 +394,9 @@ impl Interpreter {
         new: &[Option<u8>],
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
+        if new.is_empty() {
+            return Ok(());
+        }
         if addr >= HEAP_ADDRESS_START {
             let block = self.heap.block_containing(addr).map(|(a, _)| a);
             if block.is_some_and(|a| self.literal_addresses.contains(&a)) {

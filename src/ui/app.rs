@@ -3,6 +3,7 @@
 use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
 use crate::parser::ast::SourceLocation;
+use crate::saved_run::SavedRun;
 use crate::snapshot::{TerminalLine, TerminalLineKind};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -13,6 +14,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Which pane is currently focused
@@ -134,13 +136,19 @@ pub struct App {
     /// Source pane scroll state
     pub source_scroll: super::panes::SourceScrollState,
     /// Stack pane scroll state
-    pub stack_scroll: super::panes::StackScrollState,
+    pub stack_scroll: super::panes::ScrollState,
     /// Heap pane scroll state
-    pub heap_scroll: super::panes::HeapScrollState,
+    pub heap_scroll: super::panes::ScrollState,
     /// Terminal scroll offset
-    pub terminal_scroll: super::panes::TerminalScrollState,
+    pub terminal_scroll: super::panes::ScrollState,
     /// Input pane scroll state
-    pub input_scroll: super::panes::InputScrollState,
+    pub input_scroll: super::panes::ScrollState,
+
+    /// File name of the program, stored in saved runs
+    pub program_name: String,
+
+    /// Where `w` saves the run
+    pub save_path: Option<PathBuf>,
 
     /// Whether the app should quit
     pub should_quit: bool,
@@ -180,17 +188,14 @@ impl App {
             source_scroll: super::panes::SourceScrollState {
                 offset: 0,
                 target_line_row: None,
+                page: 0,
             },
-            stack_scroll: super::panes::StackScrollState {
-                offset: 0,
-                prev_item_count: 0,
-            },
-            heap_scroll: super::panes::HeapScrollState {
-                offset: 0,
-                prev_item_count: 0,
-            },
-            terminal_scroll: super::panes::TerminalScrollState { offset: 0 },
-            input_scroll: super::panes::InputScrollState { offset: 0 },
+            stack_scroll: Default::default(),
+            heap_scroll: Default::default(),
+            terminal_scroll: Default::default(),
+            input_scroll: Default::default(),
+            program_name: String::new(),
+            save_path: None,
             should_quit: false,
             status_message: String::from("Ready!"),
             error_state: None,
@@ -459,6 +464,7 @@ impl App {
             right_rows[1],
             super::panes::HeapRenderData {
                 heap: self.interpreter.heap(),
+                previous: self.interpreter.previous_heap(),
                 pointer_types: self.interpreter.pointer_types(),
                 struct_defs: self.interpreter.struct_defs(),
                 error_address: self
@@ -594,62 +600,17 @@ impl App {
                 self.is_playing = false;
                 self.step_forward();
             }
-            KeyCode::Up => match self.focused_pane {
-                FocusedPane::Source => {
-                    if let Some(row) = self.source_scroll.target_line_row {
-                        self.source_scroll.target_line_row =
-                            Some(row.saturating_add(1));
-                    }
-                }
-                FocusedPane::Stack => {
-                    if self.stack_scroll.offset > 0 {
-                        self.stack_scroll.offset =
-                            self.stack_scroll.offset.saturating_sub(1);
-                    }
-                }
-                FocusedPane::Heap => {
-                    if self.heap_scroll.offset > 0 {
-                        self.heap_scroll.offset =
-                            self.heap_scroll.offset.saturating_sub(1);
-                    }
-                }
-                FocusedPane::Terminal => {
-                    if self.terminal_scroll.offset > 0 {
-                        self.terminal_scroll.offset =
-                            self.terminal_scroll.offset.saturating_sub(1);
-                    }
-                }
-                FocusedPane::Input => {
-                    if self.input_scroll.offset > 0 {
-                        self.input_scroll.offset =
-                            self.input_scroll.offset.saturating_sub(1);
-                    }
-                }
-            },
-            KeyCode::Down => match self.focused_pane {
-                FocusedPane::Source => {
-                    if let Some(row) = self.source_scroll.target_line_row {
-                        self.source_scroll.target_line_row =
-                            Some(row.saturating_sub(1));
-                    }
-                }
-                FocusedPane::Stack => {
-                    self.stack_scroll.offset =
-                        self.stack_scroll.offset.saturating_add(1);
-                }
-                FocusedPane::Heap => {
-                    self.heap_scroll.offset =
-                        self.heap_scroll.offset.saturating_add(1);
-                }
-                FocusedPane::Terminal => {
-                    self.terminal_scroll.offset =
-                        self.terminal_scroll.offset.saturating_add(1);
-                }
-                FocusedPane::Input => {
-                    self.input_scroll.offset =
-                        self.input_scroll.offset.saturating_add(1);
-                }
-            },
+            KeyCode::Up => self.scroll(|offset, _| offset.saturating_sub(1)),
+            KeyCode::Down => self.scroll(|offset, _| offset.saturating_add(1)),
+            KeyCode::PageUp => {
+                self.scroll(|offset, page| offset.saturating_sub(page))
+            }
+            KeyCode::PageDown => {
+                self.scroll(|offset, page| offset.saturating_add(page))
+            }
+            KeyCode::Home => self.scroll(|_, _| 0),
+            KeyCode::End => self.scroll(|_, _| usize::MAX),
+            KeyCode::Char('w') | KeyCode::Char('W') => self.save(),
             KeyCode::Char(' ') => {
                 if self.last_space_press.elapsed() >= Duration::from_millis(200)
                 {
@@ -689,6 +650,57 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Move the focused pane. `target` maps the first visible row and the rows
+    /// per page to the new first row, which is clamped when drawing.
+    fn scroll(&mut self, target: impl Fn(usize, usize) -> usize) {
+        let state = match self.focused_pane {
+            FocusedPane::Source => {
+                // The current line stays visible: it moves down as the text
+                // before it scrolls into view
+                if let Some(row) = self.source_scroll.target_line_row {
+                    let page = self.source_scroll.page;
+                    let first = page.saturating_sub(row);
+                    self.source_scroll.target_line_row =
+                        Some(page.saturating_sub(target(first, page)));
+                }
+                return;
+            }
+            FocusedPane::Stack => &mut self.stack_scroll,
+            FocusedPane::Heap => &mut self.heap_scroll,
+            FocusedPane::Terminal => &mut self.terminal_scroll,
+            FocusedPane::Input => &mut self.input_scroll,
+        };
+        state.offset = target(state.offset, state.page);
+    }
+
+    /// Save the program, its input, and the current step to a file.
+    fn save(&mut self) {
+        let (None | Some(ErrorState::RuntimeError(_)), Some(path)) =
+            (&self.error_state, &self.save_path)
+        else {
+            self.status_message = "There is no run to save".to_string();
+            return;
+        };
+        let run = SavedRun {
+            name: self.program_name.clone(),
+            source: self.source_code.clone(),
+            input: self.interpreter.input(),
+            step: self.interpreter.history_position(),
+        };
+        self.status_message = match run.save(path) {
+            Ok(()) => format!("Saved to {}", path.display()),
+            Err(e) => format!("Cannot save to {}: {}", path.display(), e),
+        };
+    }
+
+    /// Go to a step, such as the one in a saved run.
+    pub fn open_at(&mut self, step: usize) {
+        // Collect the input echoes from the whole run first
+        self.interpreter.jump_to_end();
+        self.sync_input_lines();
+        self.interpreter.jump_to(step);
     }
 
     /// Step forward in execution
@@ -810,3 +822,7 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

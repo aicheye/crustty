@@ -1,5 +1,6 @@
 //! Input pane rendering for displaying original stdin input
 
+use super::utils::ScrollState;
 use crate::snapshot::{TerminalLine, TerminalLineKind};
 use ratatui::{
     layout::Rect,
@@ -9,11 +10,6 @@ use ratatui::{
     Frame,
 };
 
-/// Scroll state for the input pane
-pub struct InputScrollState {
-    pub offset: usize,
-}
-
 /// Data needed to render the input pane
 pub struct InputRenderData<'a> {
     pub all_input_lines: &'a [TerminalLine],
@@ -22,7 +18,7 @@ pub struct InputRenderData<'a> {
     pub active_count: usize,
     pub is_focused: bool,
     pub source_code: &'a str,
-    pub scroll_state: &'a mut InputScrollState,
+    pub scroll_state: &'a mut ScrollState,
 }
 
 /// Render the input pane showing the original stdin input
@@ -157,6 +153,7 @@ pub fn render_input_pane(frame: &mut Frame, area: Rect, data: InputRenderData) {
     // Ensure the last active input line is visible, then clamp scroll offset
     let content_height = area.height.saturating_sub(2) as usize; // borders
     let total_lines = paragraph_lines.len();
+    data.scroll_state.page = content_height;
     if total_lines > content_height {
         // Auto-scroll so the last active input is on screen
         if data.active_count > 0 {

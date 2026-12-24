@@ -155,6 +155,8 @@ impl Interpreter {
             }
 
             AstNode::Assignment { lhs, rhs, location } => {
+                let target = self.infer_expr_type(lhs)?;
+                self.check_conversion(rhs, &target)?;
                 let value = self.evaluate_expr(rhs)?;
                 let place = self.resolve_place(lhs)?;
                 self.assign(&place, lhs, value, *location)

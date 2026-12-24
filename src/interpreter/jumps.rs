@@ -21,8 +21,12 @@ impl Interpreter {
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
         if let Some(ret_expr) = expr {
+            let return_type = self.current_return_type();
+            if let Some(ty) = &return_type {
+                self.check_conversion(ret_expr, ty)?;
+            }
             let value = self.evaluate_expr(ret_expr)?;
-            self.return_value = match self.current_return_type() {
+            self.return_value = match return_type {
                 Some(ty) if ty.is_pointer() || ty.base != BaseType::Void => {
                     self.note_pointer_type(&value, &ty);
                     Some(self.coerce_value_to_type(value, &ty, location)?)
@@ -56,59 +60,76 @@ impl Interpreter {
         cases: &[CaseNode],
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
-        self.snapshot_at(location)?;
+        let start = if self.is_seeking_label() {
+            self.goto_case(cases)
+        } else {
+            self.snapshot_at(location)?;
+            self.matching_case(expr, cases)?
+        };
+        let Some(start) = start else {
+            return Ok(());
+        };
 
+        self.enter_scope();
+        if self.is_seeking_label() {
+            for case in &cases[..start] {
+                self.declare_skipped(case.statements())?;
+            }
+        }
+
+        let mut next = start;
+        while let Some(case) = cases.get(next) {
+            next += 1;
+            if !self.is_seeking_label() {
+                self.snapshot_at(case.location())?;
+            }
+            self.execute_statements(case.statements())?;
+
+            if self.is_seeking_label() {
+                // The label may be under another case
+                match self.goto_case(cases) {
+                    Some(index) => next = index,
+                    None => break,
+                }
+            } else if self.should_exit_block() {
+                // `break` ends the switch; everything else propagates
+                if matches!(self.control_flow, ControlFlow::Break) {
+                    self.control_flow = ControlFlow::Normal;
+                }
+                break;
+            }
+        }
+        self.exit_scope();
+        Ok(())
+    }
+
+    /// Index of the case that holds the label of the active `goto`.
+    fn goto_case(&self, cases: &[CaseNode]) -> Option<usize> {
+        cases
+            .iter()
+            .position(|case| self.has_goto_target(case.statements()))
+    }
+
+    /// Index of the case to run for the value of `expr`, or of `default`.
+    fn matching_case(
+        &mut self,
+        expr: &AstNode,
+        cases: &[CaseNode],
+    ) -> Result<Option<usize>, RuntimeError> {
         let switch_val = self.evaluate_expr(expr)?;
-
-        let mut match_index: Option<usize> = None;
-        let mut default_index: Option<usize> = None;
-
+        let mut default_index = None;
         for (i, case) in cases.iter().enumerate() {
             match case {
                 CaseNode::Case { value, .. } => {
                     let case_val = self.evaluate_expr(value)?;
                     if self.values_equal(&switch_val, &case_val) {
-                        match_index = Some(i);
-                        break;
+                        return Ok(Some(i));
                     }
                 }
-                CaseNode::Default { .. } => {
-                    default_index = Some(i);
-                }
+                CaseNode::Default { .. } => default_index = Some(i),
             }
         }
-
-        let start_index = match_index.or(default_index);
-
-        if let Some(start) = start_index {
-            self.enter_scope();
-            for case in &cases[start..] {
-                let case_location = match case {
-                    CaseNode::Case { location, .. } => *location,
-                    CaseNode::Default { location, .. } => *location,
-                };
-                self.current_location = case_location;
-                self.take_snapshot()?;
-
-                let statements = match case {
-                    CaseNode::Case { statements, .. } => statements,
-                    CaseNode::Default { statements, .. } => statements,
-                };
-
-                self.execute_statements(statements)?;
-                if self.should_exit_block() {
-                    // `break` ends the switch; everything else propagates
-                    if matches!(self.control_flow, ControlFlow::Break) {
-                        self.control_flow = ControlFlow::Normal;
-                    }
-                    self.exit_scope();
-                    return Ok(());
-                }
-            }
-            self.exit_scope();
-        }
-
-        Ok(())
+        Ok(default_index)
     }
 
     /// Returns `true` if a `case` value matches the switch value.

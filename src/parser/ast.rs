@@ -32,6 +32,19 @@ pub enum BaseType {
     Struct(String), // Struct name
 }
 
+/// First character of the internal name of a struct without a tag. The rest is
+/// its typedef name. `:` cannot appear in a C identifier.
+pub(crate) const UNTAGGED: char = ':';
+
+/// How a struct is written in C: `struct Node`, or `Point` for
+/// `typedef struct { ... } Point`.
+pub fn struct_label(name: &str) -> String {
+    match name.strip_prefix(UNTAGGED) {
+        Some(alias) => alias.to_string(),
+        None => format!("struct {}", name),
+    }
+}
+
 /// Type representation with const qualifier, pointers, and arrays
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Type {
@@ -102,6 +115,20 @@ impl Type {
             && matches!(self.base, BaseType::Struct(_))
     }
 
+    /// True for `void` itself, not `void *`.
+    pub fn is_void(&self) -> bool {
+        self.base == BaseType::Void
+            && self.pointer_depth == 0
+            && self.array_dims.is_empty()
+    }
+
+    /// True if the types are equal apart from `const`.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.pointer_depth == other.pointer_depth
+            && self.array_dims == other.array_dims
+    }
+
     /// Array-to-pointer conversion. Other types are returned unchanged.
     pub fn decay(mut self) -> Self {
         match self.array_dims.len() {
@@ -152,7 +179,7 @@ impl fmt::Display for Type {
             BaseType::Int => write!(f, "int")?,
             BaseType::Char => write!(f, "char")?,
             BaseType::Void => write!(f, "void")?,
-            BaseType::Struct(name) => write!(f, "struct {}", name)?,
+            BaseType::Struct(name) => write!(f, "{}", struct_label(name))?,
         }
         write!(f, "{}", "*".repeat(self.pointer_depth))?;
         for dim in &self.array_dims {
@@ -271,6 +298,22 @@ pub enum CaseNode {
         statements: Vec<AstNode>,
         location: SourceLocation,
     },
+}
+
+impl CaseNode {
+    pub fn statements(&self) -> &[AstNode] {
+        match self {
+            CaseNode::Case { statements, .. }
+            | CaseNode::Default { statements, .. } => statements,
+        }
+    }
+
+    pub fn location(&self) -> SourceLocation {
+        match self {
+            CaseNode::Case { location, .. }
+            | CaseNode::Default { location, .. } => *location,
+        }
+    }
 }
 
 /// AST nodes representing statements and expressions

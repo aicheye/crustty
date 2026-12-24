@@ -32,11 +32,10 @@ pub mod status;
 pub mod terminal;
 
 // Re-export render functions for convenience
-pub use heap::{render_heap_pane, HeapRenderData, HeapScrollState};
-pub use input::{render_input_pane, InputRenderData, InputScrollState};
+pub use heap::{render_heap_pane, HeapRenderData};
+pub use input::{render_input_pane, InputRenderData};
 pub use source::{render_source_pane, SourceRenderData, SourceScrollState};
-pub use stack::{render_stack_pane, StackRenderData, StackScrollState};
+pub use stack::{render_stack_pane, StackRenderData};
 pub use status::{render_status_bar, StatusRenderData};
-pub use terminal::{
-    render_terminal_pane, TerminalRenderData, TerminalScrollState,
-};
+pub use terminal::{render_terminal_pane, TerminalRenderData};
+pub use utils::ScrollState;

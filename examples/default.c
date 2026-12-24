@@ -150,6 +150,7 @@ int main(void) {
 
   char *newChar = malloc(sizeof(char));
   *newChar = 'A';
+  free(newChar);
 
   // Pointer to pointer
   int **pptr = &ptr;

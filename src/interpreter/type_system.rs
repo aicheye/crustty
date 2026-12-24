@@ -18,6 +18,7 @@ use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::value::Value;
 use crate::parser::ast::*;
+use crate::parser::const_eval;
 
 impl Interpreter {
     /// Infer the type of an expression
@@ -194,6 +195,51 @@ impl Interpreter {
                 location: *expr.location(),
             }),
         }
+    }
+
+    /// Check that C allows converting `expr` to `target` without a cast.
+    ///
+    /// Reports a pointer of another type, an `int` other than a constant 0 used
+    /// as a pointer, and a struct of another type. Dropping `const` is allowed,
+    /// as gcc only warns about it. Numbers are checked by
+    /// [`Interpreter::coerce_value_to_type`].
+    pub(crate) fn check_conversion(
+        &self,
+        expr: &AstNode,
+        target: &Type,
+    ) -> Result<(), RuntimeError> {
+        if !target.is_pointer() && !target.is_struct() {
+            return Ok(());
+        }
+        // A function that is not defined is reported when it is called
+        if let AstNode::FunctionCall { name, .. } = expr {
+            if !self.function_defs.contains_key(name)
+                && Self::builtin_return_type(name).is_none()
+            {
+                return Ok(());
+            }
+        }
+
+        let source = self.infer_expr_type(expr)?.decay();
+        let is_allowed = if target.is_pointer() {
+            const_eval(expr) == Some(0)
+                || match (target.pointee(), source.pointee()) {
+                    (Some(a), Some(b)) => {
+                        a.is_void() || b.is_void() || a.same_as(&b)
+                    }
+                    _ => false,
+                }
+        } else {
+            target.same_as(&source)
+        };
+        if is_allowed {
+            return Ok(());
+        }
+        Err(RuntimeError::TypeError {
+            expected: target.to_string(),
+            got: source.to_string(),
+            location: *expr.location(),
+        })
     }
 
     /// Implicit conversion of `value` to `target_type`, as in an assignment,

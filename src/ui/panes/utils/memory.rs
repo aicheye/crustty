@@ -1,5 +1,5 @@
 use crate::memory::sizeof_type;
-use crate::parser::ast::{BaseType, Field, StructDef, Type};
+use crate::parser::ast::{struct_label, BaseType, Field, StructDef, Type};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
@@ -23,6 +23,20 @@ pub(crate) fn calculate_field_offsets<S: BuildHasher>(
     }
 
     result
+}
+
+/// Longest text [`read_typed_value`] returns for a type.
+pub(crate) fn max_value_width(ty: &Type) -> usize {
+    const PARTIAL: usize = "[partial]".len();
+    let width = match &ty.base {
+        _ if ty.pointer_depth > 0 => "0x7fff0000".len(),
+        BaseType::Int => "-2147483648".len(),
+        // A string and its quotes
+        BaseType::Char => ty.array_dims.iter().flatten().product::<usize>() + 2,
+        BaseType::Struct(name) => struct_label(name).len(),
+        BaseType::Void => 1,
+    };
+    width.max(PARTIAL)
 }
 
 pub(crate) fn read_typed_value<S: BuildHasher>(
@@ -103,7 +117,7 @@ pub(crate) fn read_typed_value<S: BuildHasher>(
                 }
             }
         }
-        BaseType::Struct(name) => Some(format!("struct {}", name)),
+        BaseType::Struct(name) => Some(struct_label(name)),
         BaseType::Void => None,
     }
 }

@@ -1,267 +1,145 @@
 # Contributing to CRusTTY
 
-Thank you for your interest in contributing. CRusTTY is a pedagogical C
-interpreter — contributions that improve correctness, add educational value, or
-make the tool easier to understand are especially welcome.
+Fixes, new C features and clearer error messages are all welcome.
 
-## Table of Contents
+| I want to | Go to |
+|---|---|
+| run my own version | [Set up](#set-up) |
+| send a change | [Pull requests](#pull-requests) |
+| find the code for something | [Where things are](#where-things-are) |
+| add a C feature or a built-in function | [Add to C](#add-to-c) |
+| test a change | [Tests](#tests) |
+| publish a version | [Release](#release) |
 
-- [Code of Conduct](#code-of-conduct)
-- [Getting Started](#getting-started)
-- [Development Workflow](#development-workflow)
-- [Architecture Overview](#architecture-overview)
-- [Coding Conventions](#coding-conventions)
-- [Testing](#testing)
-- [Areas Open for Contribution](#areas-open-for-contribution)
-- [Submitting a Pull Request](#submitting-a-pull-request)
+For an idea of what to work on, see the
+[C that does not work yet](docs/guide.md#supported-c) or the
+[open issues](https://github.com/aicheye/crustty/issues).
 
----
+## Set up
 
-## Code of Conduct
+1. Install [Rust](https://rustup.rs) 1.88 or newer, and
+   [pre-commit](https://pre-commit.com/#install).
 
-Be respectful and constructive. Criticism of code is welcome; criticism of
-people is not.
+2. Get the code and turn on the checks:
 
----
+   ```sh
+   git clone https://github.com/aicheye/crustty
+   cd crustty
+   pre-commit install
+   ```
 
-## Getting Started
+3. Run your version:
 
-### Prerequisites
+   ```sh
+   cargo run -- default
+   cargo run -- path/to/file.c
+   ```
 
-- Rust toolchain (stable, 1.88 or later). Install via [rustup](https://rustup.rs/).
-- A terminal with Unicode and true-color support (for running the TUI manually).
+## Pull requests
 
-### Clone and build
+1. Branch from `master`, with one change per commit.
 
-```bash
-git clone https://github.com/aicheye/crustty.git
-cd crustty
-cargo build
+2. Add a [test](#tests).
+
+3. Run the checks:
+
+   ```sh
+   pre-commit run --all-files
+   ```
+
+4. Open the pull request. Say what it changes, why, and how you tested it.
+
+Commit titles follow [Conventional Commits](https://www.conventionalcommits.org),
+such as `fix(parser): accept a trailing comma`.
+
+| In the code | Do this |
+|---|---|
+| hash maps | use `FxHashMap` from `rustc-hash`, not the standard `HashMap` |
+| errors | return a `RuntimeError` instead of calling `unwrap()` |
+| Clippy warnings | fix them instead of silencing them |
+| public types and functions | give them a `///` comment |
+| interpreter internals | keep them `pub(crate)` |
+
+## Where things are
+
+CRusTTY runs the program to the end first and saves a snapshot at each step. The
+screen moves through the snapshots, so stepping back does not run anything again.
+
+```text
+source → lexer → parser → interpreter → snapshots → screen
 ```
 
-### Run the bundled example
+| To change | Look in |
+|---|---|
+| which C is accepted | `src/parser/` |
+| macros | `src/parser/macros.rs` |
+| what a statement or expression does | `src/interpreter/statements.rs`, `src/interpreter/expressions.rs` |
+| operators, and reading or writing variables | `src/interpreter/ops/` |
+| type checks | `src/interpreter/type_system.rs` |
+| built-in functions | `src/interpreter/builtins.rs` |
+| `printf` and `scanf` formats | `src/interpreter/format.rs` |
+| error messages | `src/interpreter/errors.rs` |
+| the stack and heap | `src/memory/` |
+| stepping and history | `src/interpreter/engine.rs`, `src/snapshot/mod.rs` |
+| keys | `src/ui/app.rs` |
+| a pane, or the colours | `src/ui/panes/`, `src/ui/theme.rs` |
+| saved runs | `src/saved_run.rs` |
+| command-line options | `src/main.rs` |
 
-```bash
-./target/debug/crustty default
-```
+## Add to C
 
-### Run your own C file
+### A built-in function
 
-```bash
-./target/debug/crustty path/to/file.c
-```
+1. Write `builtin_<name>` in `src/interpreter/builtins.rs`.
+2. Call it from `call_builtin` in the same file.
+3. Add it to the comment at the top of the file.
+4. Add it to the [guide](docs/guide.md#supported-c).
 
----
+### A language feature
 
-## Development Workflow
+1. Add its tokens in `src/parser/lexer.rs`.
+2. Add its node in `src/parser/ast.rs`, and parse it in `declarations.rs`,
+   `statements.rs` or `expressions.rs`.
+3. Run it in `src/interpreter/`.
+4. Add it to the [guide](docs/guide.md#supported-c).
 
-### Pre-commit hooks
+## Tests
 
-The repository ships pre-commit hooks that run automatically on every commit:
+| To test | Add |
+|---|---|
+| a C feature | `tests/programs/name.c`, and gcc's output for it in `name.out` |
+| an error | a test in `tests/program_tests.rs` |
+| the screen or keys | a test in `src/ui/app_tests.rs`, which needs no terminal |
+| a command-line option | a test in `tests/cli_tests.rs` |
+| arithmetic | a test in `tests/arithmetic_tests.rs` |
+| stepping, input, or anything else | a test in `tests/integration_test.rs` |
 
-```bash
-cargo fmt          # auto-format
-cargo clippy -- -D warnings
-cargo test
-cargo check
-cargo doc --no-deps --all-features
-```
+| To run | Run |
+|---|---|
+| all tests | `cargo test` |
+| one file | `cargo test --test program_tests` |
+| all, and show what they print | `cargo test -- --nocapture` |
 
-Make sure all four pass before pushing. Install the hooks with:
+## Release
 
-```bash
-pre-commit install
-```
+1. Set the version in `Cargo.toml`, and run `cargo check` to update `Cargo.lock`.
 
-Alternatively, you can run them manually at any time:
+2. In `CHANGELOG.md`, change `Unreleased` to the version, such as `1.2.0`.
 
-```bash
-pre-commit run --all-files
-```
+3. Commit and push to `master`, then push a signed tag that matches:
 
-### Useful commands
+   ```sh
+   git tag -s v1.2.0 -m v1.2.0
+   git push origin v1.2.0
+   ```
 
-```bash
-# Run all tests
-cargo test
+4. Wait for GitHub to build the binaries into a
+   [draft release](https://github.com/aicheye/crustty/releases), with the
+   changelog as its text. Read it, then publish it.
 
-# Run only integration tests
-cargo test --test '*'
+Publishing the draft also publishes the crate to crates.io.
 
-# Run only unit tests
-cargo test --lib
-
-# Show stdout during tests (useful for debugging interpreter output)
-cargo test -- --nocapture
-
-# Generate and open API documentation
-cargo doc --open
-```
-
----
-
-## Architecture Overview
-
-Understanding the execution pipeline helps you find the right place for a change.
-
-```markdown
-Source text
-    │
-    ▼
-Lexer (src/parser/lexer.rs)
-    │  Token stream
-    ▼
-Parser (src/parser/)
-    │  Program (AST)
-    ▼
-Interpreter (src/interpreter/)
-    │  Snapshot list
-    ▼
-TUI (src/ui/)
-```
-
-### Key modules
-
-| Module | Purpose |
-|--------|---------|
-| `parser/lexer.rs` | Converts source text to a `Token` stream. Preprocessor directives are silently skipped. |
-| `parser/ast.rs` | All AST node types (`AstNode`, `BinOp`, `Type`, …). |
-| `parser/parse.rs` | `Parser` struct — entry point for parsing a full `Program`. |
-| `interpreter/engine.rs` | `Interpreter` struct — `run()`, `step_forward()`, `step_backward()`, snapshot management. |
-| `interpreter/expressions.rs` | Expression evaluation (~38 KB, the hot path). |
-| `interpreter/ops/` | Operator helpers split by class: `binary`, `unary`, and `place` (all lvalue reads and writes). |
-| `interpreter/loops.rs` | `while`, `do-while`, `for` execution. |
-| `interpreter/jumps.rs` | `return` and `switch` execution. |
-| `interpreter/builtins.rs` | `printf`, `scanf`, `malloc`, `free`, `sizeof`. |
-| `memory/` | `Value` enum, stack frames (`stack.rs`), heap allocator (`heap.rs`). |
-| `snapshot/mod.rs` | `Snapshot` (full state clone), `SnapshotManager` (history with memory cap). |
-| `ui/app.rs` | `App` — ratatui event loop, keyboard handling, pane focus, scanf input mode. |
-| `ui/panes/` | One stateless render function per pane. |
-| `ui/theme.rs` | Central color palette (`DEFAULT_THEME`). |
-
-### Adding a new built-in function
-
-1. Add a handler method `fn builtin_<name>` in `src/interpreter/builtins.rs`.
-2. Dispatch to it from `Interpreter::call_builtin` in `engine.rs` (or wherever
-   built-in dispatch lives).
-3. Document the format specifiers / arguments in the `builtins.rs` module doc
-   (`//!` comment at the top of the file).
-4. Add an integration test in `tests/integration_test.rs`.
-
-### Adding a new C language feature
-
-1. **Lexer** — add any new tokens to `Token` in `lexer.rs`.
-2. **Parser** — add grammar rules in the appropriate sub-parser
-   (`declarations.rs`, `statements.rs`, or `expressions.rs`).
-3. **AST** — add a new `AstNode` variant (and any supporting types) in `ast.rs`.
-4. **Interpreter** — handle the new variant in `engine.rs` /
-   `interpreter/statements.rs` / `interpreter/expressions.rs`.
-5. **Tests** — add a regression test in `tests/`.
-
----
-
-## Coding Conventions
-
-- **Hash maps**: Use `FxHashMap` / `FxHashSet` from `rustc-hash` everywhere.
-  Never use `std::collections::HashMap`.
-- **Line width**: 100 characters maximum (`rustfmt.toml` enforces this).
-- **Clippy**: All warnings are errors (`-D warnings`). Fix them, don't suppress
-  them unless there is a documented reason.
-- **`pub(crate)` by default**: Interpreter internals should be `pub(crate)`, not
-  `pub`. Only types that form part of the library's external API should be `pub`.
-- **Doc comments**: Every public type and every public/`pub(crate)` function
-  should have a `///` doc comment explaining what it does. Module-level `//!`
-  comments explain the purpose of the module and list its main types/functions.
-- **No `unwrap()` in production paths**: Return a `RuntimeError` instead. Reserve
-  `unwrap()` / `expect()` for cases that are provably unreachable or in tests.
-- **Snapshots share memory**: Stack frames and heap blocks are copy-on-write, so
-  a step costs only what it changed. Execution stops with an error when the
-  history reaches the memory limit.
-
----
-
-## Testing
-
-Tests live in two places:
-
-| Location | Purpose |
-|----------|---------|
-| `tests/integration_test.rs` | End-to-end tests: parse + execute a C snippet, assert on output / error |
-| `tests/program_tests.rs` | Whole programs in `tests/programs/`, compared with gcc's output, plus error-detection tests |
-| `tests/arithmetic_tests.rs` | Focused arithmetic and type-coercion tests |
-| `src/**/*.rs` (inline `#[cfg(test)]`) | Unit tests for individual functions |
-
-### Writing an integration test
-
-```rust
-#[test]
-fn test_my_feature() {
-    let source = r#"
-        int main() {
-            // your C code here
-            return 0;
-        }
-    "#;
-
-    let mut interpreter = run_program(source).expect("should not fail");
-
-    let output: Vec<_> = interpreter
-        .terminal()
-        .get_output()
-        .into_iter()
-        .filter_map(|(s, kind)| {
-            (kind == crustty::snapshot::TerminalLineKind::Output).then_some(s)
-        })
-        .collect();
-
-    assert_eq!(output, vec!["expected output"]);
-}
-```
-
-The `run_program` helper is defined in `tests/integration_test.rs` — import it
-or copy the pattern for new test files.
-
----
-
-## Areas Open for Contribution
-
-The following items from `TRACKING.md` are good starting points:
-
-### Language / interpreter
-
-- **`typedef`, `enum`, and function-like macros**.
-- **`goto` into nested blocks** — labels in the same or an enclosing block work.
-- **Strict type checking** of pointer types and struct names.
-
-### TUI / UX
-
-- **Pagination** for the Stack and Heap panes — currently all items are rendered
-  at once, which can be slow for large programs.
-- **`memset`/`memcpy` visualization** in the Heap pane.
-
-### Unit / integration tests
-
-- **Edge-case coverage**: zero-size `malloc`, stack overflow detection,
-  deep/cyclic struct references.
-- **Full walkthrough test** for `examples/default.c`.
-
-### Performance / architecture
-
-- **Snapshot save/load**: Serialize an execution trace to disk for later replay.
-
----
-
-## Submitting a Pull Request
-
-1. Fork the repository and create a branch from `master`.
-2. Make your changes. Keep commits focused — one logical change per commit.
-3. Ensure `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` all pass.
-4. Open a pull request against `master`. Describe:
-   - **What** the change does
-   - **Why** it is needed (link to an issue if one exists)
-   - **How** you tested it (C snippets, test cases, or manual TUI verification)
-5. Address review feedback and push additional commits to the same branch.
-
----
-
-For questions or discussion, open a GitHub issue.
+| Good to know | |
+|---|---|
+| pre-releases | a version such as `1.2.0-alpha.1` does not go to crates.io |
+| no token | crates.io trusts `publish.yml` by its name, so do not rename it |

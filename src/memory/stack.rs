@@ -205,12 +205,11 @@ impl StackFrame {
         address: u64,
     ) {
         let new_var = LocalVar::new(var_type, init_state, address);
+        let redeclared = self.is_declared_in_scope(&name);
 
         // Handle scoping if we are in a nested scope
         if let Some(scope) = self.scope_stack.last_mut() {
             // A backward goto can run the same declaration twice in one scope
-            let redeclared = scope.declared.contains(&name)
-                || scope.shadowed.iter().any(|(n, _)| *n == name);
             if redeclared {
                 self.locals.insert(name, new_var);
                 return;
@@ -231,6 +230,17 @@ impl StackFrame {
                 self.insertion_order.push(name.clone());
             }
             self.locals.insert(name, new_var);
+        }
+    }
+
+    /// True if the innermost open scope already declares `name`
+    pub fn is_declared_in_scope(&self, name: &str) -> bool {
+        match self.scope_stack.last() {
+            Some(scope) => {
+                scope.declared.iter().any(|n| n == name)
+                    || scope.shadowed.iter().any(|(n, _)| n == name)
+            }
+            None => self.locals.contains_key(name),
         }
     }
 

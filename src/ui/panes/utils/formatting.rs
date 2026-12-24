@@ -1,5 +1,5 @@
 use crate::memory::value::Value;
-use crate::parser::ast::{StructDef, Type};
+use crate::parser::ast::StructDef;
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
     style::{Modifier, Style},
@@ -73,13 +73,6 @@ pub(crate) fn format_value_styled<S: BuildHasher>(
             Style::default().fg(DEFAULT_THEME.number),
         )],
     }
-}
-
-pub(crate) fn format_type_annotation<S: BuildHasher>(
-    type_: &Type,
-    _struct_defs: &HashMap<String, StructDef, S>,
-) -> String {
-    type_.to_string()
 }
 
 fn format_value_string<S: BuildHasher>(

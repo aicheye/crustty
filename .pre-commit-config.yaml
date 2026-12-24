@@ -23,6 +23,8 @@ repos:
     rev: v0.42.0
     hooks:
       - id: markdownlint
+        # the newest Node can be one that the hook cannot install
+        language_version: 22.12.0
         args: ['--fix']
 
   # Rust formatting

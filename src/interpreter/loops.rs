@@ -61,15 +61,15 @@ impl Interpreter {
     ) -> Result<(), RuntimeError> {
         self.execution_depth += 1;
         'outer_loop: loop {
-            let cond_val = self.evaluate_expr(condition)?;
-            let cond_bool = Self::value_to_bool(&cond_val, location)?;
-
-            if !cond_bool {
+            // A `goto` into the body skips the first check
+            if !self.is_seeking_label() {
+                let cond_val = self.evaluate_expr(condition)?;
+                let cond_bool = Self::value_to_bool(&cond_val, location)?;
                 self.snapshot_at(location)?;
-                break;
+                if !cond_bool {
+                    break;
+                }
             }
-
-            self.snapshot_at(location)?;
 
             match self.execute_loop_body(body)? {
                 LoopBodyResult::Exit => {
@@ -97,7 +97,9 @@ impl Interpreter {
     ) -> Result<(), RuntimeError> {
         self.execution_depth += 1;
         'outer_loop: loop {
-            self.snapshot_at(location)?;
+            if !self.is_seeking_label() {
+                self.snapshot_at(location)?;
+            }
 
             match self.execute_loop_body(body)? {
                 LoopBodyResult::Exit => {
@@ -137,22 +139,29 @@ impl Interpreter {
         self.enter_scope(); // Scope for init and loop variable
 
         if let Some(init_stmt) = init {
-            let _needs_snapshot = self.execute_statement(init_stmt)?;
+            if self.is_seeking_label() {
+                self.declare_skipped(std::slice::from_ref(init_stmt))?;
+            } else {
+                let _needs_snapshot = self.execute_statement(init_stmt)?;
+            }
         }
 
         self.execution_depth += 1;
         'outer_loop: loop {
-            if let Some(cond) = condition {
-                let cond_val = self.evaluate_expr(cond)?;
-                let cond_bool = Self::value_to_bool(&cond_val, location)?;
-
-                if !cond_bool {
-                    self.snapshot_at(location)?;
+            // A `goto` into the body skips the first check
+            if !self.is_seeking_label() {
+                let is_done = match condition {
+                    Some(cond) => {
+                        let value = self.evaluate_expr(cond)?;
+                        !Self::value_to_bool(&value, location)?
+                    }
+                    None => false,
+                };
+                self.snapshot_at(location)?;
+                if is_done {
                     break;
                 }
             }
-
-            self.snapshot_at(location)?;
 
             match self.execute_loop_body(body)? {
                 LoopBodyResult::Exit => {
