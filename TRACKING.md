@@ -4,23 +4,23 @@ This document tracks all incomplete features, known limitations, and remaining t
 
 ## 🔴 Critical Missing Features / Bugs
 
-- [ ] **Complex Member Access**: Implementation needed for nested field access via pointers (e.g., `ptr->nested.field`).
+- [x] **Complex Member Access**: Nested field access via pointers (e.g., `ptr->nested.field`).
 - [x] **Pointer Arithmetic**: Full support for mixing pointers and dereferences in arithmetic expressions (e.g., `x + *ptr`).
 - [ ] **Type Checking**:
   - [x] Mixed `char`/`int` arithmetic behavior needs verification.
   - [ ] Strict type checking for assignments and function calls.
-- [ ] **Printf Support**:
+- [x] **Printf Support**:
   - [x] Basic specifiers: `%d`, `%u`, `%x`, `%c`, `%s`, `%%`.
-  - [ ] Missing width/precision modifiers.
+  - [x] Flags, width, and precision modifiers.
 - [ ] **Goto/Label**:
   - [x] Forward gotos within the same function (the `goto cleanup` pattern).
-  - [ ] Backward gotos (jumping to a label before the goto statement).
+  - [x] Backward gotos (jumping to a label before the goto statement).
   - [ ] Goto into nested blocks.
 
 ## 🟡 TUI & Usability Improvements
 
 - [ ] **Performance**:
-  - [ ] Implement pagination/windowing for Stack and Heap panes (currently renders all items, potentially slow).
+  - [x] Limit Stack and Heap panes to 1000 rows per variable or heap block.
   - [ ] Optimize large memory snapshot rendering.
 - [ ] **Display Limits**:
   - [ ] Handle deep or cyclic struct references in variables view (verify recursion limits).
@@ -34,8 +34,8 @@ This document tracks all incomplete features, known limitations, and remaining t
   - [ ] Ensure `main.rs` gracefully transitions to TUI.
   - [ ] Better error reporting for runtime errors without TUI mode.
 - [ ] **Standard Library**:
-  - [ ] Add `memset`, `memcpy`, `strcpy` built-ins.
-  - [ ] Support `NULL` macro properly in all contexts.
+  - [x] Add `memset`, `memcpy`, `strcpy` built-ins.
+  - [x] Support `NULL` macro properly in all contexts.
 - [x] **Error Handling**:
   - [x] Use-after-free errors now produce `RuntimeError::UseAfterFree` with proper address instead of generic `InvalidMemoryOperation`.
 
@@ -53,7 +53,7 @@ This document tracks all incomplete features, known limitations, and remaining t
 ## 🧊 Backlog / Future
 
 - [ ] **Parser**: Switch to `nom` or similar if hand-written parser becomes unmaintainable.
-- [ ] **Snapshot Optimization**: Implement copy-on-write instead of full cloning for memory efficiency.
+- [x] **Snapshot Optimization**: Copy-on-write stack frames and heap blocks.
 - [ ] **Save/Load**: Capability to save execution trace to file.
 
 ## Completed Cleanup

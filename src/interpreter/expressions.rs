@@ -10,13 +10,6 @@
 //! - Function calls (including built-ins)
 //! - Type casts and sizeof operator
 //!
-//! # Performance Optimizations
-//!
-//! Hot-path functions are marked with `#[inline]` for better performance:
-//! - Arithmetic operations with overflow checking
-//! - Value comparison
-//! - Bitwise operations
-//!
 //! # Safety
 //!
 //! All arithmetic operations use checked math to detect overflows and emit
@@ -24,6 +17,7 @@
 
 use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
+use crate::interpreter::ops::place::is_lvalue;
 use crate::memory::{sizeof_type, value::Value};
 use crate::parser::ast::*;
 
@@ -33,8 +27,7 @@ impl Interpreter {
         &mut self,
         expr: &AstNode,
     ) -> Result<Value, RuntimeError> {
-        let location =
-            Self::get_location(expr).unwrap_or(self.current_location);
+        let location = *expr.location();
 
         match expr {
             AstNode::IntLiteral(n, _) => Ok(Value::Int(*n)),
@@ -42,43 +35,42 @@ impl Interpreter {
             AstNode::CharLiteral(c, _) => Ok(Value::Char(*c)),
 
             AstNode::StringLiteral(s, loc) => {
-                let bytes = s.as_bytes();
-                let addr =
-                    self.heap.allocate(bytes.len() + 1).map_err(|_| {
-                        RuntimeError::OutOfMemory {
-                            requested: bytes.len() + 1,
-                            limit: self.heap.max_size(),
-                        }
-                    })?;
-
-                for (i, &byte) in bytes.iter().enumerate() {
-                    self.heap
-                        .write_byte(addr + i as u64, byte)
-                        .map_err(|e| Self::map_heap_error(e, *loc))?;
-                }
-                self.heap
-                    .write_byte(addr + bytes.len() as u64, 0)
-                    .map_err(|e| Self::map_heap_error(e, *loc))?;
-
-                Ok(Value::Pointer(addr))
+                self.string_literal_address(s, *loc).map(Value::Pointer)
             }
 
             AstNode::Null { .. } => Ok(Value::Null),
 
-            AstNode::Variable(name, loc) => {
-                let var = self.get_current_frame_var(name, *loc)?;
+            AstNode::Variable(..)
+            | AstNode::ArrayAccess { .. }
+            | AstNode::PointerMemberAccess { .. } => {
+                self.read_lvalue(expr, location)
+            }
 
-                if !var.var_type.array_dims.is_empty() {
-                    Ok(Value::Pointer(var.address))
-                } else {
-                    if !var.init_state.is_initialized() {
-                        return Err(RuntimeError::UninitializedRead {
-                            var: name.clone(),
-                            address: Some(var.address),
-                            location: *loc,
-                        });
-                    }
-                    Ok(var.value.clone())
+            AstNode::MemberAccess { .. } if is_lvalue(expr) => {
+                self.read_lvalue(expr, location)
+            }
+
+            // Member of a temporary struct, e.g. `make_point().x`
+            AstNode::MemberAccess {
+                object,
+                member,
+                location,
+            } => {
+                let object_type = self.infer_expr_type(object)?;
+                self.field_info(&object_type, member, *location)?;
+                match self.evaluate_expr(object)? {
+                    Value::Struct(mut fields) => fields
+                        .remove(member)
+                        .ok_or_else(|| RuntimeError::MissingStructField {
+                            struct_name: object_type.to_string(),
+                            field_name: member.clone(),
+                            location: *location,
+                        }),
+                    other => Err(RuntimeError::TypeError {
+                        expected: "struct".to_string(),
+                        got: format!("{:?}", other),
+                        location: *location,
+                    }),
                 }
             }
 
@@ -127,7 +119,7 @@ impl Interpreter {
                 op,
                 operand,
                 location,
-            } => self.evaluate_unary_op(op, operand, *location),
+            } => self.evaluate_unary_op(expr, op, operand, *location),
 
             AstNode::TernaryOp {
                 condition,
@@ -154,43 +146,18 @@ impl Interpreter {
             AstNode::Cast {
                 target_type,
                 expr,
-                location: _,
+                location,
             } => {
                 let val = self.evaluate_expr(expr)?;
-
-                if let Value::Pointer(addr) = val {
-                    if target_type.pointer_depth > 0 {
-                        let mut pointee_type = target_type.clone();
-                        pointee_type.pointer_depth -= 1;
-                        self.pointer_types.insert(addr, pointee_type);
-                    }
-                }
-
+                let val = self.cast_value(val, target_type, *location)?;
+                self.note_pointer_type(&val, target_type);
                 Ok(val)
             }
 
-            AstNode::MemberAccess {
-                object,
-                member,
-                location,
-            } => self.evaluate_member_access(object, member, *location),
-
-            AstNode::PointerMemberAccess {
-                object,
-                member,
-                location,
-            } => self.evaluate_pointer_member_access(object, member, *location),
-
-            AstNode::ArrayAccess {
-                array,
-                index,
-                location,
-            } => self.evaluate_array_access(array, index, *location),
-
             AstNode::Assignment { lhs, rhs, location } => {
                 let value = self.evaluate_expr(rhs)?;
-                self.assign_to_lvalue(lhs, value.clone(), *location)?;
-                Ok(value)
+                let place = self.resolve_place(lhs)?;
+                self.assign(&place, lhs, value, *location)
             }
 
             AstNode::SizeofType {
@@ -214,15 +181,34 @@ impl Interpreter {
                 op,
                 rhs,
                 location,
-            } => {
-                self.execute_compound_assignment(lhs, op, rhs, *location)?;
-                self.evaluate_expr(lhs)
-            }
+            } => self.evaluate_compound_assignment(lhs, op, rhs, *location),
 
             _ => Err(RuntimeError::UnsupportedOperation {
                 message: format!("Cannot evaluate expression: {:?}", expr),
                 location,
             }),
         }
+    }
+
+    /// Address of a string literal. Equal literals share one heap block, so a
+    /// literal inside a loop is allocated once.
+    fn string_literal_address(
+        &mut self,
+        text: &str,
+        location: SourceLocation,
+    ) -> Result<u64, RuntimeError> {
+        if let Some(&addr) = self.string_literals.get(text) {
+            return Ok(addr);
+        }
+
+        let bytes: Vec<_> = text.bytes().chain([0]).map(Some).collect();
+        let addr = self.allocate_heap(bytes.len())?;
+        self.write_bytes(addr, &bytes, location)?;
+        self.string_literals.insert(text.to_string(), addr);
+        self.literal_addresses.insert(addr);
+
+        let char_pointer = Type::new(BaseType::Char).with_pointer();
+        self.note_pointer_type(&Value::Pointer(addr), &char_pointer);
+        Ok(addr)
     }
 }

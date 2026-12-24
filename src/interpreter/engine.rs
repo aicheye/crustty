@@ -17,21 +17,21 @@
 //! - [`super::statements`]: Statement execution implementation
 //! - [`super::expressions`]: Expression evaluation implementation
 //! - [`super::builtins`]: Built-in function implementations
-//! - [`super::ops::assign`]: Memory operations and struct field access
+//! - [`super::ops::place`]: Resolving, reading, and writing lvalues
 //! - [`super::type_system`]: Type inference and compatibility
 
-use crate::interpreter::constants::STACK_ADDRESS_START;
+use crate::interpreter::constants::{GLOBALS_FRAME, STACK_ADDRESS_START};
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::{
     heap::Heap,
-    sizeof_type,
     stack::{LocalVar, Stack},
     value::Value,
 };
 use crate::parser::ast::{StructDef as AstStructDef, *};
 use crate::snapshot::{MockTerminal, Snapshot, SnapshotManager};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) enum ControlFlow {
@@ -68,16 +68,22 @@ pub struct Interpreter {
     pub(crate) execution_depth: usize,
 
     /// Struct definitions (name -> StructDef)
-    pub(crate) struct_defs: FxHashMap<String, AstStructDef>,
+    pub(crate) struct_defs: Arc<FxHashMap<String, AstStructDef>>,
 
     /// Function definitions (name -> FunctionDef)
-    pub(crate) function_defs: FxHashMap<String, FunctionDef>,
+    pub(crate) function_defs: FxHashMap<String, Arc<FunctionDef>>,
+
+    /// Global variable declarations, in source order
+    pub(crate) globals: Vec<AstNode>,
 
     /// Current execution control flow state
     pub(crate) control_flow: ControlFlow,
 
     /// Mapping from stack addresses to (frame_depth, variable_name)
-    pub(crate) stack_address_map: BTreeMap<u64, (usize, String)>,
+    pub(crate) stack_address_map: Arc<BTreeMap<u64, (usize, String)>>,
+
+    /// First address used by each open scope, to unmap its variables on exit
+    pub(crate) scope_starts: Vec<u64>,
 
     /// Next available stack address
     pub(crate) next_stack_address: u64,
@@ -86,10 +92,13 @@ pub struct Interpreter {
     pub(crate) return_value: Option<Value>,
 
     /// Mapping from heap pointer addresses to their types
-    pub(crate) pointer_types: FxHashMap<u64, Type>,
+    pub(crate) pointer_types: Arc<FxHashMap<u64, Type>>,
 
-    /// Cache for struct field info: (struct_name, field_name) -> (offset, type)
-    pub(crate) field_info_cache: FxHashMap<(String, String), (usize, Type)>,
+    /// Heap address of each string literal evaluated so far
+    pub(crate) string_literals: FxHashMap<String, u64>,
+
+    /// The addresses in `string_literals`; these blocks are read-only
+    pub(crate) literal_addresses: FxHashSet<u64>,
 
     /// Last runtime error that occurred during execution (if any)
     pub(crate) last_runtime_error: Option<RuntimeError>,
@@ -115,6 +124,7 @@ impl Interpreter {
     pub fn new(program: Program, snapshot_memory_limit: usize) -> Self {
         let mut struct_defs = FxHashMap::default();
         let mut function_defs = FxHashMap::default();
+        let mut globals = Vec::new();
 
         // Index structs and functions for fast lookup
         for node in &program.nodes {
@@ -137,14 +147,15 @@ impl Interpreter {
                 } => {
                     function_defs.insert(
                         name.clone(),
-                        FunctionDef {
+                        Arc::new(FunctionDef {
                             params: params.clone(),
                             body: body.clone(),
                             return_type: return_type.clone(),
                             location: *location,
-                        },
+                        }),
                     );
                 }
+                AstNode::VarDecl { .. } => globals.push(node.clone()),
                 _ => {}
             }
         }
@@ -157,14 +168,17 @@ impl Interpreter {
             snapshot_manager: SnapshotManager::new(snapshot_memory_limit),
             history_position: 0,
             execution_depth: 0,
-            struct_defs,
+            struct_defs: Arc::new(struct_defs),
             function_defs,
+            globals,
             control_flow: ControlFlow::Normal,
-            stack_address_map: BTreeMap::new(),
+            stack_address_map: Arc::default(),
+            scope_starts: Vec::new(),
             next_stack_address: STACK_ADDRESS_START,
             return_value: None,
-            pointer_types: FxHashMap::default(),
-            field_info_cache: FxHashMap::default(),
+            pointer_types: Arc::default(),
+            string_literals: FxHashMap::default(),
+            literal_addresses: FxHashSet::default(),
             last_runtime_error: None,
             stdin_tokens: Vec::new(),
             stdin_token_index: 0,
@@ -187,58 +201,20 @@ impl Interpreter {
             .ok_or(RuntimeError::NoMainFunction)?
             .clone();
 
-        // Take initial snapshot
-        self.take_snapshot()?;
-
-        // Push initial stack frame for main
-        self.stack.push_frame("main".to_string(), None);
-
-        // Execute main function body
-        self.snapshot_at(main_fn.location)?;
-
-        for stmt in &main_fn.body {
-            match self.execute_statement(stmt) {
-                Ok(needs_snapshot) => {
-                    // Only snapshot if we're continuing normal execution
-                    if matches!(self.control_flow, ControlFlow::Normal)
-                        && needs_snapshot
-                    {
-                        if let Err(e) = self.take_snapshot() {
-                            self.last_runtime_error = Some(e.clone());
-                            return Err(e);
-                        }
-                    }
-                }
-                Err(RuntimeError::ScanfNeedsInput { location }) => {
-                    // Snapshot at the scanf line before pausing, so the source
-                    // pane highlights the scanf line (not the previous statement).
-                    // Use the location from the error itself: current_location may
-                    // still point at the last body statement (e.g. printf) when
-                    // scanf appears in a loop condition.
-                    self.current_location = location;
-                    let _ = self.take_snapshot();
-                    self.paused_at_scanf = true;
-                    return Ok(());
-                }
-                Err(e) => {
-                    let _ = self.take_snapshot();
-                    self.last_runtime_error = Some(e.clone());
-                    return Err(e);
-                }
+        let result = self.run_program(&main_fn);
+        if let Err(e) = &result {
+            // Record the state at the failing line
+            if let Some(location) = e.location() {
+                self.current_location = *location;
             }
-            if !matches!(self.control_flow, ControlFlow::Normal) {
-                break;
-            }
-        }
+            let _ = self.take_snapshot();
 
-        // Check for unresolved goto target
-        if let ControlFlow::Goto(ref label) = self.control_flow {
-            let err = RuntimeError::UndefinedVariable {
-                name: format!("label '{}'", label),
-                location: self.current_location,
-            };
-            self.last_runtime_error = Some(err.clone());
-            return Err(err);
+            if e.is_execution_signal() {
+                self.paused_at_scanf = true;
+                return Ok(());
+            }
+            self.last_runtime_error = Some(e.clone());
+            return result;
         }
 
         self.control_flow = ControlFlow::Finished;
@@ -246,9 +222,28 @@ impl Interpreter {
         Ok(())
     }
 
+    fn run_program(
+        &mut self,
+        main_fn: &FunctionDef,
+    ) -> Result<(), RuntimeError> {
+        self.take_snapshot()?;
+
+        if !self.globals.is_empty() {
+            self.stack.push_frame(GLOBALS_FRAME.to_string(), None);
+            for decl in self.globals.clone() {
+                self.execute_statement(&decl)?;
+                self.take_snapshot()?;
+            }
+        }
+
+        self.stack.push_frame("main".to_string(), None);
+        self.snapshot_at(main_fn.location)?;
+        self.execute_statements(&main_fn.body)?;
+        self.check_goto_resolved()
+    }
+
     /// Reset all mutable execution state so we can rerun the same program.
-    /// Preserves `function_defs`, `struct_defs`, `field_info_cache`, `stdin_tokens`,
-    /// and `snapshot_memory_limit`.
+    /// Preserves the program, `stdin_tokens`, and `snapshot_memory_limit`.
     fn reset_for_rerun(&mut self) {
         self.stack = Stack::new();
         self.heap = Heap::default();
@@ -258,10 +253,13 @@ impl Interpreter {
         self.history_position = 0;
         self.execution_depth = 0;
         self.control_flow = ControlFlow::Normal;
-        self.stack_address_map = BTreeMap::new();
+        self.stack_address_map = Arc::default();
+        self.scope_starts.clear();
         self.next_stack_address = STACK_ADDRESS_START;
         self.return_value = None;
-        self.pointer_types = FxHashMap::default();
+        self.pointer_types = Arc::default();
+        self.string_literals.clear();
+        self.literal_addresses.clear();
         self.last_runtime_error = None;
         self.stdin_token_index = 0;
         self.paused_at_scanf = false;
@@ -282,7 +280,9 @@ impl Interpreter {
             input.split_whitespace().map(|s| s.to_string()).collect();
         self.stdin_tokens.extend(new_tokens);
         self.reset_for_rerun();
-        self.run()?;
+        // An error is kept in `last_runtime_error` and reported when the user
+        // steps to it
+        let _ = self.run();
         // Navigate to the post-scanf snapshot.  position_before is the index of
         // the "at-scanf" snapshot (taken just before pausing); after rerun that
         // same index holds the completed-scanf state.
@@ -318,10 +318,11 @@ impl Interpreter {
         if let Some(frame) = self.stack.current_frame_mut() {
             frame.push_scope();
         }
+        self.scope_starts.push(self.next_stack_address);
     }
 
-    /// Helper to get a variable from the current stack frame
-    pub(crate) fn get_current_frame_var(
+    /// Find a variable in the current frame, then among the globals
+    pub(crate) fn lookup_var(
         &self,
         name: &str,
         location: SourceLocation,
@@ -330,19 +331,43 @@ impl Interpreter {
             .stack
             .current_frame()
             .ok_or(RuntimeError::NoStackFrame { location })?;
+        let globals = self
+            .stack
+            .frames()
+            .first()
+            .filter(|frame| frame.function_name == GLOBALS_FRAME);
 
         frame
             .get_var(name)
+            .or_else(|| globals?.get_var(name))
             .ok_or_else(|| RuntimeError::UndefinedVariable {
                 name: name.to_string(),
                 location,
             })
     }
 
+    /// True while global declarations are being executed
+    pub(crate) fn in_globals(&self) -> bool {
+        self.stack
+            .current_frame()
+            .is_some_and(|frame| frame.function_name == GLOBALS_FRAME)
+    }
+
+    /// Unmap every stack address from `start` up. Addresses are never reused,
+    /// so a pointer to a dead variable is always detected.
+    pub(crate) fn forget_addresses_from(&mut self, start: u64) {
+        if self.stack_address_map.range(start..).next().is_some() {
+            Arc::make_mut(&mut self.stack_address_map).split_off(&start);
+        }
+    }
+
     /// Exit the current scope in the current stack frame
     pub(crate) fn exit_scope(&mut self) {
         if let Some(frame) = self.stack.current_frame_mut() {
             frame.pop_scope();
+        }
+        if let Some(start) = self.scope_starts.pop() {
+            self.forget_addresses_from(start);
         }
     }
 
@@ -352,22 +377,8 @@ impl Interpreter {
         &mut self,
         stmt: &AstNode,
     ) -> Result<bool, RuntimeError> {
-        // If searching for a goto label, skip statements until we find the target
-        if let ControlFlow::Goto(ref target) = self.control_flow {
-            if let AstNode::Label { name, location } = stmt {
-                if name == target {
-                    self.control_flow = ControlFlow::Normal;
-                    self.current_location = *location;
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-
         // Update current location
-        if let Some(loc) = Self::get_location(stmt) {
-            self.current_location = loc;
-        }
+        self.current_location = *stmt.location();
 
         match stmt {
             AstNode::VarDecl {
@@ -385,18 +396,13 @@ impl Interpreter {
                 Ok(true)
             }
 
-            AstNode::Assignment { lhs, rhs, location } => {
-                self.execute_assignment(lhs, rhs, *location)?;
-                Ok(true)
-            }
-
-            AstNode::CompoundAssignment {
-                lhs,
-                op,
-                rhs,
-                location,
-            } => {
-                self.execute_compound_assignment(lhs, op, rhs, *location)?;
+            AstNode::Declarations { decls, .. } => {
+                for (i, decl) in decls.iter().enumerate() {
+                    if i > 0 {
+                        self.take_snapshot()?;
+                    }
+                    self.execute_statement(decl)?;
+                }
                 Ok(true)
             }
 
@@ -460,27 +466,9 @@ impl Interpreter {
                 location: _,
             } => {
                 self.enter_scope();
-                for stmt in statements {
-                    let needs_snapshot = self.execute_statement(stmt)?;
-                    if self.should_exit_block() {
-                        self.exit_scope();
-                        return Ok(false);
-                    }
-                    if needs_snapshot {
-                        self.take_snapshot()?;
-                    }
-                }
+                self.execute_statements(statements)?;
                 self.exit_scope();
                 Ok(false)
-            }
-
-            AstNode::FunctionCall {
-                name,
-                args,
-                location,
-            } => {
-                self.execute_function_call(name, args, *location)?;
-                Ok(true)
             }
 
             AstNode::ExpressionStatement { expr, .. } => {
@@ -519,10 +507,11 @@ impl Interpreter {
                 Ok(true)
             }
 
-            _ => Err(RuntimeError::UnsupportedOperation {
-                message: format!("Unexpected statement type: {:?}", stmt),
-                location: self.current_location,
-            }),
+            // An expression without a statement wrapper, as in `for (i = 0; ...)`
+            _ => {
+                self.evaluate_expr(stmt)?;
+                Ok(true)
+            }
         }
     }
 
@@ -599,14 +588,19 @@ impl Interpreter {
             let snapshot = snapshot.clone();
             self.restore_snapshot(&snapshot);
             Ok(())
-        } else if let Some(ref error) = self.last_runtime_error {
-            Err(error.clone())
         } else {
-            Err(RuntimeError::HistoryOperationFailed {
+            Err(self.end_of_history_error())
+        }
+    }
+
+    /// The runtime error that ended execution, or a plain end-of-history error
+    fn end_of_history_error(&self) -> RuntimeError {
+        self.last_runtime_error.clone().unwrap_or_else(|| {
+            RuntimeError::HistoryOperationFailed {
                 message: "Reached end of execution".to_string(),
                 location: self.current_location,
-            })
-        }
+            }
+        })
     }
 
     /// Step over: advance until execution depth returns to current level or lower
@@ -625,10 +619,7 @@ impl Interpreter {
                     return Ok(());
                 }
             } else {
-                return Err(RuntimeError::HistoryOperationFailed {
-                    message: "Reached end of execution".to_string(),
-                    location: self.current_location,
-                });
+                return Err(self.end_of_history_error());
             }
         }
     }
@@ -668,44 +659,6 @@ impl Interpreter {
         &self.terminal
     }
 
-    /// Resolve a pointer address to a stack variable, handling interior pointers
-    /// Returns (base_address, frame_depth, variable_name)
-    pub(crate) fn resolve_stack_pointer(
-        &self,
-        addr: u64,
-        location: SourceLocation,
-    ) -> Result<(u64, usize, String), RuntimeError> {
-        let entry = self.stack_address_map.range(..=addr).next_back();
-
-        if let Some((&base_addr, (frame_depth, var_name))) = entry {
-            // Check if address is within variable bounds
-            // We need to look up the variable to get its size
-            let frame = self
-                .stack
-                .frames()
-                .get(*frame_depth)
-                .ok_or(RuntimeError::InvalidFrameDepth { location })?;
-            let var = frame.get_var(var_name).ok_or_else(|| {
-                RuntimeError::UndefinedVariable {
-                    name: var_name.clone(),
-                    location,
-                }
-            })?;
-
-            let size = sizeof_type(&var.var_type, &self.struct_defs) as u64;
-
-            if addr < base_addr + size {
-                return Ok((base_addr, *frame_depth, var_name.clone()));
-            }
-        }
-
-        Err(RuntimeError::InvalidPointer {
-            message: format!("Invalid stack pointer: 0x{:x}", addr),
-            address: Some(addr),
-            location,
-        })
-    }
-
     pub fn pointer_types(&self) -> &FxHashMap<u64, Type> {
         &self.pointer_types
     }
@@ -722,8 +675,16 @@ impl Interpreter {
         &self.struct_defs
     }
 
-    pub fn function_defs(&self) -> &FxHashMap<String, FunctionDef> {
+    pub fn function_defs(&self) -> &FxHashMap<String, Arc<FunctionDef>> {
         &self.function_defs
+    }
+
+    /// Jump to the last snapshot
+    pub fn jump_to_end(&mut self) {
+        let last = self.snapshot_manager.len().saturating_sub(1);
+        if let Some(snapshot) = self.snapshot_manager.get(last).cloned() {
+            self.restore_snapshot(&snapshot);
+        }
     }
 
     /// Rewind to the beginning of execution history
@@ -744,42 +705,6 @@ impl Interpreter {
                 message: "Failed to restore initial snapshot".to_string(),
                 location: self.current_location,
             })
-        }
-    }
-
-    /// Get source location from an AST node
-    #[inline]
-    pub(crate) fn get_location(node: &AstNode) -> Option<SourceLocation> {
-        match node {
-            AstNode::IntLiteral(_, loc) => Some(*loc),
-            AstNode::StringLiteral(_, loc) => Some(*loc),
-            AstNode::Null { location } => Some(*location),
-            AstNode::Variable(_, loc) => Some(*loc),
-            AstNode::BinaryOp { location, .. } => Some(*location),
-            AstNode::UnaryOp { location, .. } => Some(*location),
-            AstNode::TernaryOp { location, .. } => Some(*location),
-            AstNode::FunctionCall { location, .. } => Some(*location),
-            AstNode::VarDecl { location, .. } => Some(*location),
-            AstNode::Assignment { location, .. } => Some(*location),
-            AstNode::CompoundAssignment { location, .. } => Some(*location),
-            AstNode::Return { location, .. } => Some(*location),
-            AstNode::If { location, .. } => Some(*location),
-            AstNode::While { location, .. } => Some(*location),
-            AstNode::DoWhile { location, .. } => Some(*location),
-            AstNode::For { location, .. } => Some(*location),
-            AstNode::Switch { location, .. } => Some(*location),
-            AstNode::Break { location } => Some(*location),
-            AstNode::Continue { location } => Some(*location),
-            AstNode::Goto { location, .. } => Some(*location),
-            AstNode::Label { location, .. } => Some(*location),
-            AstNode::ExpressionStatement { location, .. } => Some(*location),
-            AstNode::ArrayAccess { location, .. } => Some(*location),
-            AstNode::MemberAccess { location, .. } => Some(*location),
-            AstNode::PointerMemberAccess { location, .. } => Some(*location),
-            AstNode::Cast { location, .. } => Some(*location),
-            AstNode::SizeofType { location, .. } => Some(*location),
-            AstNode::SizeofExpr { location, .. } => Some(*location),
-            _ => None,
         }
     }
 

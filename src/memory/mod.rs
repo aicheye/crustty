@@ -37,13 +37,12 @@ pub fn sizeof_type<S: BuildHasher>(
     t: &Type,
     struct_defs: &HashMap<String, StructDef, S>,
 ) -> usize {
-    // If it's a pointer, size is always 8 bytes
-    if t.pointer_depth > 0 {
+    if t.is_pointer() {
         return 8;
     }
 
-    // Calculate base type size
     let base_size = match &t.base {
+        _ if t.pointer_depth > 0 => 8, // array of pointers
         BaseType::Int => 4,
         BaseType::Char => 1,
         BaseType::Void => 0, // sizeof(void) is technically undefined, but we use 0
@@ -53,25 +52,17 @@ pub fn sizeof_type<S: BuildHasher>(
                 .fields
                 .iter()
                 .map(|f| sizeof_type(&f.field_type, struct_defs))
-                .sum(),
+                .fold(0, usize::saturating_add),
             // Unknown struct: fall back to size 0 instead of panicking, so
-            // rendering and pointer-arithmetic code can never crash on a
-            // malformed type. Execution paths validate types up front (see
-            // `Interpreter::ensure_type_complete`) and surface a clean
-            // `RuntimeError::StructNotDefined` before ever reaching here.
+            // rendering code can never crash on a malformed type. Execution
+            // paths validate types up front (`Interpreter::ensure_type_complete`).
             None => 0,
         },
     };
 
-    // For arrays, multiply by dimensions. An unknown dimension (e.g. `int a[]`)
-    // contributes a factor of 0 rather than panicking.
-    if t.array_dims.is_empty() {
-        base_size
-    } else {
-        t.array_dims
-            .iter()
-            .fold(base_size, |size, dim| size * dim.unwrap_or(0))
-    }
+    t.array_dims
+        .iter()
+        .fold(base_size, |size, dim| size.saturating_mul(dim.unwrap_or(0)))
 }
 
 /// Perform pointer arithmetic: addr + offset (scaled by pointee size)

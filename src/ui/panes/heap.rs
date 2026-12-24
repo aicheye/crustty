@@ -18,7 +18,8 @@
 //! - **Struct Layout**: Visualizes struct field layout with offsets
 
 use super::utils::{
-    calculate_field_offsets, format_type_annotation, read_typed_value,
+    calculate_field_offsets, format_type_annotation, hidden_row,
+    read_typed_value, MAX_ROWS,
 };
 use crate::memory::{heap::BlockState, heap::Heap, sizeof_type};
 use crate::parser::ast::{BaseType, StructDef, Type};
@@ -47,6 +48,37 @@ pub struct HeapRenderData<'a, S: BuildHasher, T: BuildHasher> {
     pub error_address: Option<u64>,
     pub is_focused: bool,
     pub scroll_state: &'a mut HeapScrollState,
+}
+
+/// List the fields of every struct in a block as `(label, offset, size, type)`.
+///
+/// Labels are `x` for a single struct and `[1].x` for an array. Fields that
+/// start past the end of a too-small block, or after `MAX_ROWS`, are left out.
+fn block_fields<S: BuildHasher>(
+    def: &StructDef,
+    block_size: usize,
+    struct_defs: &std::collections::HashMap<String, StructDef, S>,
+) -> Vec<(String, usize, usize, Type)> {
+    let fields = calculate_field_offsets(&def.fields, struct_defs);
+    let struct_size: usize = fields.iter().map(|(_, _, size, _)| size).sum();
+    let count = block_size.checked_div(struct_size).unwrap_or(0).max(1);
+
+    let mut result = Vec::new();
+    for i in 0..count {
+        for (name, offset, size, field_type) in &fields {
+            let offset = i * struct_size + offset;
+            if offset >= block_size || result.len() >= MAX_ROWS {
+                return result;
+            }
+            let label = if count > 1 {
+                format!("[{}].{}", i, name)
+            } else {
+                name.clone()
+            };
+            result.push((label, offset, *size, field_type.clone()));
+        }
+    }
+    result
 }
 
 /// Render the heap pane
@@ -158,10 +190,10 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
             // Show hex dump of allocated data with dynamic wrapping
             if block.state == BlockState::Allocated {
                 let typ_opt = data.pointer_types.get(addr);
+                let mut shown_bytes = block.size;
 
                 // Check if this is a struct type
-                let is_struct = typ_opt
-                    .is_some_and(|t| matches!(t.base, BaseType::Struct(_)));
+                let is_struct = typ_opt.is_some_and(Type::is_struct);
 
                 if is_struct {
                     // Show struct with field annotations
@@ -173,10 +205,18 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                         if let Some(struct_def) =
                             data.struct_defs.get(struct_name)
                         {
-                            let field_info = calculate_field_offsets(
-                                &struct_def.fields,
+                            let field_info = block_fields(
+                                struct_def,
+                                block.size,
                                 data.struct_defs,
                             );
+                            if field_info.len() >= MAX_ROWS {
+                                shown_bytes = field_info
+                                    .last()
+                                    .map_or(0, |(_, offset, size, _)| {
+                                        offset + size
+                                    });
+                            }
                             let max_field_len = field_info
                                 .iter()
                                 .map(|(n, _, _, _)| n.len())
@@ -224,8 +264,8 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
 
                                 // Prepare annotation parts
                                 let value_str_opt = read_typed_value(
-                                    &block.data[offset..],
-                                    &block.init_map[offset..],
+                                    &block.data[offset..field_end],
+                                    &block.init_map[offset..field_end],
                                     &field_type,
                                     data.struct_defs,
                                 );
@@ -236,7 +276,11 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                                             .fg(DEFAULT_THEME.comment),
                                     ),
                                     Span::styled(
-                                        ".",
+                                        if field_name.starts_with('[') {
+                                            ""
+                                        } else {
+                                            "."
+                                        },
                                         Style::default().fg(DEFAULT_THEME.fg),
                                     ),
                                     Span::styled(
@@ -338,7 +382,10 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                             let max_elem_size = elem_size;
                             let target_hex_width = max_elem_size * 3; // Each byte is "XX "
 
-                            for elem_idx in 0..num_elements {
+                            if num_elements > MAX_ROWS {
+                                shown_bytes = MAX_ROWS * elem_size;
+                            }
+                            for elem_idx in 0..num_elements.min(MAX_ROWS) {
                                 let offset = elem_idx * elem_size;
                                 let elem_end =
                                     (offset + elem_size).min(block.size);
@@ -412,7 +459,7 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
 
                             // If there are remaining bytes that don't fit in an element, show them
                             let remaining_offset = num_elements * elem_size;
-                            if remaining_offset < block.size {
+                            if remaining_offset < shown_bytes {
                                 let full_addr = *addr + remaining_offset as u64;
                                 let mut hex_part =
                                     format!("  0x{:08x}: ", full_addr);
@@ -438,8 +485,10 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                                 (available_width / 3).max(1);
                             let bytes_per_line = 16.min(max_bytes_per_line);
 
+                            shown_bytes =
+                                block.size.min(MAX_ROWS * bytes_per_line);
                             for line_start in
-                                (0..block.size).step_by(bytes_per_line)
+                                (0..shown_bytes).step_by(bytes_per_line)
                             {
                                 let line_end = (line_start + bytes_per_line)
                                     .min(block.size);
@@ -468,8 +517,9 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                         let max_bytes_per_line = (available_width / 3).max(1);
                         let bytes_per_line = 16.min(max_bytes_per_line);
 
+                        shown_bytes = block.size.min(MAX_ROWS * bytes_per_line);
                         for line_start in
-                            (0..block.size).step_by(bytes_per_line)
+                            (0..shown_bytes).step_by(bytes_per_line)
                         {
                             let line_end =
                                 (line_start + bytes_per_line).min(block.size);
@@ -491,6 +541,11 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                             ));
                         }
                     }
+                }
+
+                if shown_bytes < block.size {
+                    all_items
+                        .push(hidden_row(block.size - shown_bytes, "bytes"));
                 }
             }
 
@@ -538,4 +593,33 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
 
     let list = List::new(visible_items).block(block);
     frame.render_widget(list, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::ast::Field;
+    use std::collections::HashMap;
+
+    #[test]
+    fn block_fields_covers_arrays_and_small_blocks() {
+        let field = |name: &str| Field {
+            name: name.to_string(),
+            field_type: Type::new(BaseType::Int),
+        };
+        let def = StructDef {
+            name: "P".to_string(),
+            fields: vec![field("x"), field("y")],
+        };
+        let labels = |size| -> Vec<String> {
+            block_fields(&def, size, &HashMap::<String, StructDef>::new())
+                .into_iter()
+                .map(|(label, ..)| label)
+                .collect()
+        };
+        assert_eq!(labels(8), ["x", "y"]);
+        assert_eq!(labels(16), ["[0].x", "[0].y", "[1].x", "[1].y"]);
+        assert_eq!(labels(4), ["x"]);
+        assert_eq!(labels(8_000_000).len(), MAX_ROWS);
+    }
 }

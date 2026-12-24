@@ -25,7 +25,7 @@ use ratatui::{
 };
 
 /// Simple syntax highlighting for C-like C code
-pub fn highlight_source_code(line: &str) -> Line<'_> {
+pub fn highlight_source_code(line: &str) -> Line<'static> {
     let mut spans = Vec::new();
     let mut current_word = String::new();
 
@@ -43,7 +43,7 @@ pub fn highlight_source_code(line: &str) -> Line<'_> {
                 current_word.clear();
             }
             spans.push(Span::styled(
-                line[i..].to_string(),
+                chars[i..].iter().collect::<String>(),
                 Style::default().fg(DEFAULT_THEME.comment),
             ));
             break;
@@ -63,11 +63,10 @@ pub fn highlight_source_code(line: &str) -> Line<'_> {
                     end += 1;
                 }
             }
-            if end < chars.len() {
-                end += 1;
-            }
+            // Include the closing quote; an unterminated string ends the line
+            end = (end + 1).min(chars.len());
             spans.push(Span::styled(
-                line[i..end].to_string(),
+                chars[i..end].iter().collect::<String>(),
                 Style::default().fg(DEFAULT_THEME.string), // Strings
             ));
             i = end;
@@ -268,7 +267,9 @@ pub fn render_source_pane(
             };
 
             // Highlight syntax
-            let mut content_line = highlight_source_code(line);
+            // The terminal cells cannot hold tabs, so expand them
+            let mut content_line =
+                highlight_source_code(&line.replace('\t', "    "));
 
             // Apply background style
             if is_error && is_current {
@@ -292,4 +293,29 @@ pub fn render_source_pane(
 
     let paragraph = Paragraph::new(visible_lines).block(block);
     frame.render_widget(paragraph, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(line: &str) -> String {
+        highlight_source_code(line)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn highlighting_keeps_the_text_unchanged() {
+        for line in [
+            "int x = 1; // naïve – comment",
+            "/* é */ printf(\"héllo\\n\"); // ok",
+            "printf(\"unterminated",
+            "printf(\"ends with backslash\\",
+        ] {
+            assert_eq!(text(line), line);
+        }
+    }
 }

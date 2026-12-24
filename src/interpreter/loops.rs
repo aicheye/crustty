@@ -34,30 +34,18 @@ impl Interpreter {
         body: &[AstNode],
     ) -> Result<LoopBodyResult, RuntimeError> {
         self.enter_scope();
-        for stmt in body {
-            let needs_snapshot = self.execute_statement(stmt)?;
-            if !matches!(self.control_flow, ControlFlow::Normal) {
-                if matches!(self.control_flow, ControlFlow::Break) {
-                    self.control_flow = ControlFlow::Normal;
-                    self.exit_scope();
-                    return Ok(LoopBodyResult::Break);
-                }
-                if matches!(self.control_flow, ControlFlow::Continue) {
-                    self.control_flow = ControlFlow::Normal;
-                    self.exit_scope();
-                    return Ok(LoopBodyResult::Continue);
-                }
-
-                // Return, Goto, Finished -> Exit
-                self.exit_scope();
-                return Ok(LoopBodyResult::Exit);
-            }
-            if needs_snapshot {
-                self.take_snapshot()?;
-            }
-        }
+        self.execute_statements(body)?;
         self.exit_scope();
-        Ok(LoopBodyResult::Continue)
+
+        let result = match self.control_flow {
+            ControlFlow::Normal | ControlFlow::Continue => {
+                LoopBodyResult::Continue
+            }
+            ControlFlow::Break => LoopBodyResult::Break,
+            _ => return Ok(LoopBodyResult::Exit),
+        };
+        self.control_flow = ControlFlow::Normal;
+        Ok(result)
     }
 
     /// Executes a `while (condition) { body }` loop.

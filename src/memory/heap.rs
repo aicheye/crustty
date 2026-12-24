@@ -14,7 +14,9 @@
 //! require changes to 50+ call sites with minimal functional benefit.
 
 use super::value::Address;
-use crate::interpreter::constants::HEAP_ADDRESS_START;
+use crate::interpreter::constants::{HEAP_ADDRESS_START, HEAP_BLOCK_GAP};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// State of a heap block
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,9 +100,12 @@ impl HeapBlock {
 }
 
 /// The heap
+///
+/// Blocks are copy-on-write, so snapshots share every block that did not change.
+/// Unallocated bytes separate the blocks, so an overrun hits no other block.
 #[derive(Debug, Clone)]
 pub struct Heap {
-    allocations: std::collections::HashMap<Address, HeapBlock>,
+    allocations: BTreeMap<Address, Arc<HeapBlock>>,
     next_address: Address,
     total_allocated_bytes: usize,
     max_heap_size: usize,
@@ -110,7 +115,7 @@ impl Heap {
     /// Create a new heap with a maximum size limit
     pub fn new(max_heap_size: usize) -> Self {
         Heap {
-            allocations: std::collections::HashMap::new(),
+            allocations: BTreeMap::new(),
             next_address: HEAP_ADDRESS_START, // Start heap at high address
             total_allocated_bytes: 0,
             max_heap_size,
@@ -119,7 +124,8 @@ impl Heap {
 
     /// Allocate a block of memory
     pub fn allocate(&mut self, size: usize) -> Result<Address, String> {
-        if self.total_allocated_bytes + size > self.max_heap_size {
+        if self.total_allocated_bytes.saturating_add(size) > self.max_heap_size
+        {
             return Err(format!(
                 "Out of memory: requested {} bytes, {} already allocated, limit is {}",
                 size, self.total_allocated_bytes, self.max_heap_size
@@ -127,8 +133,10 @@ impl Heap {
         }
 
         let addr = self.next_address;
-        self.next_address += size as u64;
-        self.allocations.insert(addr, HeapBlock::new(size));
+        self.next_address = (addr + size as u64 + HEAP_BLOCK_GAP)
+            .next_multiple_of(HEAP_BLOCK_GAP);
+        self.allocations
+            .insert(addr, Arc::new(HeapBlock::new(size)));
         self.total_allocated_bytes += size;
 
         Ok(addr)
@@ -138,7 +146,8 @@ impl Heap {
     pub fn free(&mut self, addr: Address) -> Result<(), String> {
         match self.allocations.get_mut(&addr) {
             Some(block) if block.state == BlockState::Allocated => {
-                block.state = BlockState::Tombstone;
+                self.total_allocated_bytes -= block.size;
+                Arc::make_mut(block).state = BlockState::Tombstone;
                 Ok(())
             }
             Some(block) if block.state == BlockState::Tombstone => {
@@ -173,7 +182,9 @@ impl Heap {
         addr: Address,
     ) -> Result<&mut HeapBlock, String> {
         match self.allocations.get_mut(&addr) {
-            Some(block) if block.state == BlockState::Allocated => Ok(block),
+            Some(block) if block.state == BlockState::Allocated => {
+                Ok(Arc::make_mut(block))
+            }
             Some(_) => Err(format!(
                 "Use-after-free: address 0x{:x} has been freed",
                 addr
@@ -186,13 +197,20 @@ impl Heap {
     }
 
     /// Get all allocations (for UI display, includes tombstones)
-    pub fn allocations(
-        &self,
-    ) -> &std::collections::HashMap<Address, HeapBlock> {
+    pub fn allocations(&self) -> &BTreeMap<Address, Arc<HeapBlock>> {
         &self.allocations
     }
 
-    /// Get total allocated bytes
+    /// Find the block that contains `addr`, freed blocks included
+    pub fn block_containing(
+        &self,
+        addr: Address,
+    ) -> Option<(Address, &HeapBlock)> {
+        let (&start, block) = self.allocations.range(..=addr).next_back()?;
+        (addr < start + block.size as u64).then_some((start, block.as_ref()))
+    }
+
+    /// Get total allocated bytes (freed blocks excluded)
     pub fn total_allocated(&self) -> usize {
         self.total_allocated_bytes
     }
@@ -208,16 +226,7 @@ impl Heap {
         addr: Address,
         byte: u8,
     ) -> Result<(), String> {
-        // Find the block containing this address
-        let mut target_block_addr = None;
-        for (&block_addr, block) in &self.allocations {
-            if addr >= block_addr && addr < block_addr + block.size as u64 {
-                target_block_addr = Some(block_addr);
-                break;
-            }
-        }
-
-        let block_addr = target_block_addr.ok_or_else(|| {
+        let (block_addr, _) = self.block_containing(addr).ok_or_else(|| {
             format!(
                 "Invalid write: address 0x{:x} not in any allocated block",
                 addr
@@ -233,16 +242,7 @@ impl Heap {
 
     /// Read a single byte from an address
     pub fn read_byte(&self, addr: Address) -> Result<u8, String> {
-        // Find the block containing this address
-        let mut target_block_addr = None;
-        for (&block_addr, block) in &self.allocations {
-            if addr >= block_addr && addr < block_addr + block.size as u64 {
-                target_block_addr = Some(block_addr);
-                break;
-            }
-        }
-
-        let block_addr = target_block_addr.ok_or_else(|| {
+        let (block_addr, _) = self.block_containing(addr).ok_or_else(|| {
             format!(
                 "Invalid read: address 0x{:x} not in any allocated block",
                 addr
@@ -257,6 +257,60 @@ impl Heap {
         }
 
         Ok(block.data[offset])
+    }
+
+    /// Read `size` bytes from one block; `None` marks an uninitialized byte
+    pub fn read_range(
+        &self,
+        addr: Address,
+        size: usize,
+    ) -> Result<Vec<Option<u8>>, String> {
+        let (block_addr, offset) = self.check_range(addr, size, "read")?;
+        let block = self.get_block(block_addr)?;
+        let range = offset..offset + size;
+        Ok(block.data[range.clone()]
+            .iter()
+            .zip(&block.init_map[range])
+            .map(|(&byte, &init)| init.then_some(byte))
+            .collect())
+    }
+
+    /// Write bytes within one block; `None` marks the byte uninitialized
+    pub fn write_range(
+        &mut self,
+        addr: Address,
+        bytes: &[Option<u8>],
+    ) -> Result<(), String> {
+        let (block_addr, offset) =
+            self.check_range(addr, bytes.len(), "write")?;
+        let block = self.get_block_mut(block_addr)?;
+        for (i, byte) in bytes.iter().enumerate() {
+            block.data[offset + i] = byte.unwrap_or(0);
+            block.init_map[offset + i] = byte.is_some();
+        }
+        Ok(())
+    }
+
+    /// Return the containing block and the offset of `addr` within it
+    fn check_range(
+        &self,
+        addr: Address,
+        size: usize,
+        access: &str,
+    ) -> Result<(Address, usize), String> {
+        let outside = |bad: Address| {
+            format!(
+                "Invalid {}: address 0x{:x} not in any allocated block",
+                access, bad
+            )
+        };
+        let (start, block) =
+            self.block_containing(addr).ok_or_else(|| outside(addr))?;
+        let end = start + block.size as u64;
+        if addr + size as u64 > end {
+            return Err(outside(end));
+        }
+        Ok((start, (addr - start) as usize))
     }
 
     /// Write multiple bytes starting at an address

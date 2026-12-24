@@ -7,8 +7,11 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.5.0
     hooks:
+      # The .out files are exact gcc output
       - id: trailing-whitespace
+        exclude: ^tests/programs/.*\.out$
       - id: end-of-file-fixer
+        exclude: ^tests/programs/.*\.out$
       - id: check-yaml
       - id: check-toml
       - id: check-merge-conflict

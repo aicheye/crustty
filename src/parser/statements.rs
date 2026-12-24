@@ -95,6 +95,14 @@ impl Parser {
             });
         }
 
+        // Empty statement
+        if self.match_token(&Token::Semicolon(loc)) {
+            return Ok(AstNode::Block {
+                statements: Vec::new(),
+                location: loc,
+            });
+        }
+
         if self.match_token(&Token::LBrace(loc)) {
             let statements = self.parse_block_statements()?;
             self.expect_token(
@@ -382,58 +390,70 @@ impl Parser {
         Ok(statements)
     }
 
-    /// Parse variable declaration: `type name[[size]]* [= init];`
-    /// Supports C-style array declarations: int arr[5];
+    /// Parse variable declaration: `type declarator [= init] {, declarator [= init]};`
     pub(crate) fn parse_variable_declaration(
         &mut self,
     ) -> Result<AstNode, ParseError> {
-        let mut var_type = self.parse_type()?;
-        let name = self.expect_identifier()?;
-        let loc = self.previous_location();
+        let base = self.parse_base_type()?;
+        let (var_type, name) = self.parse_declarator(&base)?;
+        let location = self.previous_name_location;
+        let mut decls = self.parse_declarators_rest(&base, var_type, name)?;
 
-        // Check for C-style array dimensions after the variable name: int arr[5];
-        while self.match_token(&Token::LBracket(self.current_location())) {
-            if self.check(&Token::RBracket(self.current_location())) {
-                // Unsized array []
-                var_type.array_dims.push(None);
-                self.advance();
+        Ok(if decls.len() == 1 {
+            decls.remove(0)
+        } else {
+            AstNode::Declarations { decls, location }
+        })
+    }
+
+    /// Parse the rest of a declaration whose first declarator is already parsed.
+    pub(crate) fn parse_declarators_rest(
+        &mut self,
+        base: &Type,
+        mut var_type: Type,
+        mut name: String,
+    ) -> Result<Vec<AstNode>, ParseError> {
+        let mut decls = Vec::new();
+        loop {
+            let location = self.previous_name_location;
+            let init = if self.match_token(&Token::Eq(location)) {
+                Some(Box::new(self.parse_initializer()?))
             } else {
-                // Sized array [N]
-                let size_expr = self.parse_expression()?;
-                // For now, require compile-time constant (int literal)
-                if let AstNode::IntLiteral(n, _) = size_expr {
-                    var_type.array_dims.push(Some(n as usize));
-                } else {
-                    return Err(ParseError {
-                        message: "Array size must be a constant integer"
-                            .to_string(),
-                        location: self.current_location(),
-                    });
-                }
-                self.expect_token(
-                    &Token::RBracket(self.current_location()),
-                    "Expected ']' after array size",
-                )?;
+                None
+            };
+            decls.push(AstNode::VarDecl {
+                name,
+                var_type,
+                init,
+                location,
+            });
+
+            if !self.match_token(&Token::Comma(location)) {
+                break;
             }
+            (var_type, name) = self.parse_declarator(base)?;
         }
 
-        let init = if self.match_token(&Token::Eq(self.current_location())) {
-            Some(Box::new(self.parse_expression()?))
-        } else {
-            None
-        };
+        self.expect_semicolon("after variable declaration")?;
+        Ok(decls)
+    }
 
-        self.expect_token(
-            &Token::Semicolon(self.current_location()),
-            "Expected ';' after variable declaration",
-        )?;
+    /// Parse initializer: `expr` or `{init, init, ...}`
+    fn parse_initializer(&mut self) -> Result<AstNode, ParseError> {
+        let location = self.current_location();
+        if !self.match_token(&Token::LBrace(location)) {
+            return self.parse_assignment();
+        }
 
-        Ok(AstNode::VarDecl {
-            name,
-            var_type,
-            init,
-            location: loc,
-        })
+        let mut items = Vec::new();
+        while !self.check(&Token::RBrace(location)) {
+            items.push(self.parse_initializer()?);
+            if !self.match_token(&Token::Comma(location)) {
+                break;
+            }
+        }
+        self.expect_rbrace("after initializer list")?;
+        Ok(AstNode::InitList { items, location })
     }
 
     /// Parse statement or block (for if/while/for bodies)

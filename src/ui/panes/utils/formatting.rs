@@ -68,13 +68,9 @@ pub(crate) fn format_value_styled<S: BuildHasher>(
                 .fg(DEFAULT_THEME.error)
                 .add_modifier(Modifier::DIM),
         )],
-        // Handle explicit Null case if Value enum has it (it seemed to in read_file output)
-        // Wait, check Value enum. read_file output had Value::Null around line 348.
-        // It might be redundant with Pointer(0) but if it exists...
-        // Let's check src/memory/value.rs
-        _ => vec![Span::styled(
-            "Unknown",
-            Style::default().fg(DEFAULT_THEME.error),
+        Value::Null => vec![Span::styled(
+            "NULL",
+            Style::default().fg(DEFAULT_THEME.number),
         )],
     }
 }
@@ -83,35 +79,7 @@ pub(crate) fn format_type_annotation<S: BuildHasher>(
     type_: &Type,
     _struct_defs: &HashMap<String, StructDef, S>,
 ) -> String {
-    let mut s = String::new();
-
-    match &type_.base {
-        crate::parser::ast::BaseType::Int => s.push_str("int"),
-        crate::parser::ast::BaseType::Char => s.push_str("char"),
-        crate::parser::ast::BaseType::Void => s.push_str("void"),
-        crate::parser::ast::BaseType::Struct(name) => {
-            s.push_str("struct ");
-            s.push_str(name);
-        }
-    }
-
-    if type_.is_const {
-        s.insert_str(0, "const ");
-    }
-
-    for _ in 0..type_.pointer_depth {
-        s.push('*');
-    }
-
-    for dim in &type_.array_dims {
-        if let Some(size) = dim {
-            s.push_str(&format!("[{}]", size));
-        } else {
-            s.push_str("[]");
-        }
-    }
-
-    s
+    type_.to_string()
 }
 
 fn format_value_string<S: BuildHasher>(
@@ -157,7 +125,7 @@ fn format_value_string<S: BuildHasher>(
             s
         }
         Value::Uninitialized => "[uninit]".to_string(),
-        _ => "Unknown".to_string(),
+        Value::Null => "NULL".to_string(),
     }
 }
 

@@ -1,11 +1,16 @@
 [package]
 name = "crustty"
-version = "1.0.0"
+version = "1.1.0"
+rust-version = "1.88"
 edition = "2021"
 authors = ["Sean Yang <sean@seanyang.me>"]
 description = "A time-travel C interpreter with memory visualization"
 license = "MIT"
 repository = "https://github.com/aicheye/crustty"
+readme = "README.md"
+keywords = ["c", "interpreter", "debugger", "tui", "education"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+exclude = [".claude/", ".github/", ".markdownlint.yaml", ".pre-commit-config.yaml", "CLAUDE.md", "crustty.png"]
 
 [dependencies]
 ratatui = "0.28"

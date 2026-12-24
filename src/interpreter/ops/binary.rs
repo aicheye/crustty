@@ -1,20 +1,12 @@
 //! Binary operator evaluation for the interpreter.
 //!
-//! Adds `impl Interpreter` methods covering:
-//!
-//! - Checked arithmetic (`+`, `-`, `*`, `/`, `%`) with overflow detection
-//! - Pointer arithmetic (scale by pointee size)
-//! - Comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) across numeric and pointer types
-//! - Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`)
-//! - Compound-assignment operators (`+=`, `-=`, `*=`, `/=`, `%=`)
-//!
-//! All methods are `pub(crate)` — they are implementation details of the interpreter.
+//! Integer arithmetic is checked for overflow. Pointer arithmetic is scaled by
+//! the declared pointee size.
 
-use crate::interpreter::constants::HEAP_ADDRESS_START;
 use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::{sizeof_type, value::Value};
-use crate::parser::ast::{AstNode, BinOp, SourceLocation};
+use crate::parser::ast::{AstNode, BaseType, BinOp, SourceLocation, Type};
 
 impl Interpreter {
     /// Helper to coerce numeric types (Char, Int) to i32
@@ -28,254 +20,170 @@ impl Interpreter {
         }
     }
 
-    /// Returns the size in bytes of the type pointed to by `addr`.
+    /// Applies a non-assigning, non-short-circuiting binary operator.
     ///
-    /// For stack pointers, the pointee type is looked up from the owning stack frame.
-    /// For heap pointers, the pointee type is looked up from `self.pointer_types`.
-    /// Used to scale integer offsets in pointer arithmetic expressions.
-    pub(crate) fn get_pointer_scale(
+    /// Operand types are only used to scale pointer arithmetic.
+    pub(crate) fn apply_binary_op(
         &self,
-        addr: u64,
-        location: SourceLocation,
-    ) -> Result<u64, RuntimeError> {
-        if addr < HEAP_ADDRESS_START {
-            let (_, frame_depth, var_name) =
-                self.resolve_stack_pointer(addr, location)?;
-            // Logic to get variable without borrowing issues (resolve returns clones/indices)
-            let frames = self.stack.frames();
-            let frame = frames
-                .get(frame_depth)
-                .ok_or(RuntimeError::InvalidFrameDepth { location })?;
-            let var = frame.get_var(&var_name).ok_or(
-                RuntimeError::UndefinedVariable {
-                    name: var_name,
-                    location,
-                },
-            )?;
-
-            if !var.var_type.array_dims.is_empty() {
-                let elem_type = var.var_type.element_type();
-                Ok(sizeof_type(&elem_type, &self.struct_defs) as u64)
-            } else {
-                Ok(sizeof_type(&var.var_type, &self.struct_defs) as u64)
-            }
-        } else {
-            let pointee = self.pointer_types.get(&addr).ok_or(
-                RuntimeError::InvalidPointer {
-                    message: format!("Unknown type for pointer 0x{:x}", addr),
-                    address: Some(addr),
-                    location,
-                },
-            )?;
-            Ok(sizeof_type(pointee, &self.struct_defs) as u64)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn checked_add_values(
-        &self,
-        left: &Value,
-        right: &Value,
+        op: &BinOp,
+        (left, left_type): (&Value, &Type),
+        (right, right_type): (&Value, &Type),
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
-        // 1. Numeric addition (Int/Char + Int/Char)
         if let (Some(a), Some(b)) =
             (self.coerce_to_int(left), self.coerce_to_int(right))
         {
-            return a
-                .checked_add(b)
-                .ok_or(RuntimeError::IntegerOverflow {
-                    operation: format!("{} + {}", a, b),
-                    location,
-                })
-                .map(Value::Int);
+            return Self::int_op(op, a, b, location);
         }
 
-        // 2. Pointer arithmetic
-        match (left, right) {
-            (Value::Pointer(addr), right_val)
-            | (right_val, Value::Pointer(addr)) => {
-                if let Some(offset) = self.coerce_to_int(right_val) {
-                    let scale = self.get_pointer_scale(*addr, location)?;
-                    let scaled_offset = offset as i64 * scale as i64;
-                    Ok(Value::Pointer((*addr as i64 + scaled_offset) as u64))
-                } else {
-                    Err(RuntimeError::TypeError {
-                        expected: "int or pointer".to_string(),
-                        got: format!("{:?} + {:?}", left, right),
-                        location,
-                    })
+        match op {
+            BinOp::Add if left.is_pointer() => {
+                self.offset_pointer(left, left_type, right, 1, location)
+            }
+            BinOp::Add if right.is_pointer() => {
+                self.offset_pointer(right, right_type, left, 1, location)
+            }
+            BinOp::Sub => match (left.as_pointer(), right.as_pointer()) {
+                (Some(a), Some(b)) => {
+                    let size = self.pointee_size(left_type);
+                    Ok(Value::Int(((a as i64 - b as i64) / size) as i32))
                 }
+                _ => self.offset_pointer(left, left_type, right, -1, location),
+            },
+            BinOp::Eq => {
+                self.compare_values(left, right, |a, b| a == b, location)
             }
-            _ => Err(RuntimeError::TypeError {
-                expected: "int or pointer".to_string(),
-                got: format!("{:?} + {:?}", left, right),
+            BinOp::Ne => {
+                self.compare_values(left, right, |a, b| a != b, location)
+            }
+            BinOp::Lt => {
+                self.compare_values(left, right, |a, b| a < b, location)
+            }
+            BinOp::Le => {
+                self.compare_values(left, right, |a, b| a <= b, location)
+            }
+            BinOp::Gt => {
+                self.compare_values(left, right, |a, b| a > b, location)
+            }
+            BinOp::Ge => {
+                self.compare_values(left, right, |a, b| a >= b, location)
+            }
+            _ => Err(Self::operand_error(op, left, right, location)),
+        }
+    }
+
+    fn operand_error(
+        op: &BinOp,
+        left: &Value,
+        right: &Value,
+        location: SourceLocation,
+    ) -> RuntimeError {
+        RuntimeError::TypeError {
+            expected: format!("operands valid for {:?}", op),
+            got: format!("{:?} and {:?}", left, right),
+            location,
+        }
+    }
+
+    /// Integer operators, with overflow, division, and shift-range checks.
+    fn int_op(
+        op: &BinOp,
+        a: i32,
+        b: i32,
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
+        let overflow = |symbol: &str| RuntimeError::IntegerOverflow {
+            operation: format!("{} {} {}", a, symbol, b),
+            location,
+        };
+        let by_zero = |name: &str| RuntimeError::DivisionError {
+            operation: format!("{} by zero", name),
+            location,
+        };
+
+        let result = match op {
+            BinOp::Add => a.checked_add(b).ok_or_else(|| overflow("+"))?,
+            BinOp::Sub => a.checked_sub(b).ok_or_else(|| overflow("-"))?,
+            BinOp::Mul => a.checked_mul(b).ok_or_else(|| overflow("*"))?,
+            BinOp::Div if b == 0 => return Err(by_zero("Division")),
+            BinOp::Div => a.checked_div(b).ok_or_else(|| overflow("/"))?,
+            BinOp::Mod if b == 0 => return Err(by_zero("Modulo")),
+            BinOp::Mod => a.checked_rem(b).ok_or_else(|| overflow("%"))?,
+            BinOp::BitAnd => a & b,
+            BinOp::BitOr => a | b,
+            BinOp::BitXor => a ^ b,
+            // Shifting by a negative amount or by 32 or more is undefined in C
+            BinOp::BitShl if !(0..32).contains(&b) => {
+                return Err(overflow("<<"));
+            }
+            BinOp::BitShr if !(0..32).contains(&b) => {
+                return Err(overflow(">>"));
+            }
+            BinOp::BitShl => a << b,
+            BinOp::BitShr => a >> b,
+            BinOp::Eq => i32::from(a == b),
+            BinOp::Ne => i32::from(a != b),
+            BinOp::Lt => i32::from(a < b),
+            BinOp::Le => i32::from(a <= b),
+            BinOp::Gt => i32::from(a > b),
+            BinOp::Ge => i32::from(a >= b),
+            _ => {
+                return Err(Self::operand_error(
+                    op,
+                    &Value::Int(a),
+                    &Value::Int(b),
+                    location,
+                ));
+            }
+        };
+        Ok(Value::Int(result))
+    }
+
+    /// Size used to scale arithmetic on `pointer_type`. `void *` scales by 1.
+    fn pointee_size(&self, pointer_type: &Type) -> i64 {
+        pointer_type
+            .clone()
+            .decay()
+            .pointee()
+            .map_or(1, |t| sizeof_type(&t, &self.struct_defs))
+            .max(1) as i64
+    }
+
+    /// Computes `pointer + sign * offset * sizeof(*pointer)`.
+    fn offset_pointer(
+        &self,
+        pointer: &Value,
+        pointer_type: &Type,
+        offset: &Value,
+        sign: i64,
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
+        let (Some(addr), Some(offset)) =
+            (pointer.as_pointer(), self.coerce_to_int(offset))
+        else {
+            return Err(RuntimeError::TypeError {
+                expected: "pointer and int".to_string(),
+                got: format!("{:?} and {:?}", pointer, offset),
                 location,
-            }),
-        }
-    }
+            });
+        };
 
-    /// Subtracts `right` from `left` with overflow checking.
-    ///
-    /// Supports `int - int`, `pointer - int` (scaled), and `pointer - pointer`
-    /// (returning element-count difference). Returns [`RuntimeError::IntegerOverflow`]
-    /// on overflow, or [`RuntimeError::TypeError`] for unsupported type combinations.
-    #[inline]
-    pub(crate) fn checked_sub_values(
-        &self,
-        left: &Value,
-        right: &Value,
-        location: SourceLocation,
-    ) -> Result<Value, RuntimeError> {
-        // 1. Numeric subtraction
-        if let (Some(a), Some(b)) =
-            (self.coerce_to_int(left), self.coerce_to_int(right))
-        {
-            return a
-                .checked_sub(b)
-                .ok_or(RuntimeError::IntegerOverflow {
-                    operation: format!("{} - {}", a, b),
-                    location,
-                })
-                .map(Value::Int);
-        }
-
-        match (left, right) {
-            (Value::Pointer(addr), right_val) => {
-                if let Some(offset) = self.coerce_to_int(right_val) {
-                    let scale = self.get_pointer_scale(*addr, location)?;
-                    let scaled_offset = offset as i64 * scale as i64;
-                    Ok(Value::Pointer((*addr as i64 - scaled_offset) as u64))
-                } else if let Value::Pointer(addr2) = right_val {
-                    let scale = self.get_pointer_scale(*addr, location)?;
-                    let diff_bytes = (*addr as i64) - (*addr2 as i64);
-                    let diff_elems =
-                        diff_bytes.checked_div(scale as i64).unwrap_or(0);
-                    Ok(Value::Int(diff_elems as i32))
-                } else {
-                    Err(RuntimeError::TypeError {
-                        expected: "int or pointer".to_string(),
-                        got: format!("{:?} - {:?}", left, right),
-                        location,
-                    })
-                }
-            }
-            _ => Err(RuntimeError::TypeError {
-                expected: "int or pointer".to_string(),
-                got: format!("{:?} - {:?}", left, right),
+        let bytes = sign * offset as i64 * self.pointee_size(pointer_type);
+        if addr == 0 && bytes != 0 {
+            return Err(RuntimeError::InvalidPointer {
+                message: "arithmetic on a NULL pointer".to_string(),
+                address: None,
                 location,
-            }),
+            });
         }
-    }
-
-    /// Multiplies `left` by `right` with overflow checking.
-    ///
-    /// Only numeric types (`int`, `char`) are supported; pointer multiplication is a
-    /// type error. Returns [`RuntimeError::IntegerOverflow`] on overflow.
-    #[inline]
-    pub(crate) fn checked_mul_values(
-        &self,
-        left: &Value,
-        right: &Value,
-        location: SourceLocation,
-    ) -> Result<Value, RuntimeError> {
-        if let (Some(a), Some(b)) =
-            (self.coerce_to_int(left), self.coerce_to_int(right))
-        {
-            return a
-                .checked_mul(b)
-                .ok_or(RuntimeError::IntegerOverflow {
-                    operation: format!("{} * {}", a, b),
-                    location,
-                })
-                .map(Value::Int);
-        }
-
-        Err(RuntimeError::TypeError {
-            expected: "int".to_string(),
-            got: format!("{:?} * {:?}", left, right),
-            location,
+        Ok(match addr.wrapping_add_signed(bytes) {
+            0 => Value::Null,
+            addr => Value::Pointer(addr),
         })
     }
 
-    /// Divides `left` by `right` with divide-by-zero and overflow checking.
-    ///
-    /// Returns [`RuntimeError::DivisionError`] for division by zero, and
-    /// [`RuntimeError::IntegerOverflow`] for `i32::MIN / -1`.
-    #[inline]
-    pub(crate) fn checked_div_values(
-        &self,
-        left: &Value,
-        right: &Value,
-        location: SourceLocation,
-    ) -> Result<Value, RuntimeError> {
-        if let (Some(a), Some(b)) =
-            (self.coerce_to_int(left), self.coerce_to_int(right))
-        {
-            if b == 0 {
-                return Err(RuntimeError::DivisionError {
-                    operation: "Division by zero".to_string(),
-                    location,
-                });
-            }
-            return a
-                .checked_div(b)
-                .ok_or(RuntimeError::IntegerOverflow {
-                    operation: format!("{} / {}", a, b),
-                    location,
-                })
-                .map(Value::Int);
-        }
-
-        Err(RuntimeError::TypeError {
-            expected: "int".to_string(),
-            got: format!("{:?} / {:?}", left, right),
-            location,
-        })
-    }
-
-    /// Computes `left % right` with modulo-by-zero and overflow checking.
-    ///
-    /// Returns [`RuntimeError::DivisionError`] for modulo by zero.
-    #[inline]
-    pub(crate) fn checked_mod_values(
-        &self,
-        left: &Value,
-        right: &Value,
-        location: SourceLocation,
-    ) -> Result<Value, RuntimeError> {
-        if let (Some(a), Some(b)) =
-            (self.coerce_to_int(left), self.coerce_to_int(right))
-        {
-            if b == 0 {
-                return Err(RuntimeError::DivisionError {
-                    operation: "Modulo by zero".to_string(),
-                    location,
-                });
-            }
-            return a
-                .checked_rem(b)
-                .ok_or(RuntimeError::IntegerOverflow {
-                    operation: format!("{} % {}", a, b),
-                    location,
-                })
-                .map(Value::Int);
-        }
-
-        Err(RuntimeError::TypeError {
-            expected: "int".to_string(),
-            got: format!("{:?} % {:?}", left, right),
-            location,
-        })
-    }
-
-    /// Compares `left` and `right` using the provided comparator closure `cmp`.
-    ///
-    /// Supports `int`/`char` (promoted to `i64`), `pointer`/`pointer`, and
-    /// `pointer`/`NULL` comparisons. Returns `Value::Int(1)` for true and
-    /// `Value::Int(0)` for false.
-    #[inline]
-    pub(crate) fn compare_values<F>(
+    /// Compares two pointers, or a pointer with the integer constant 0.
+    fn compare_values<F>(
         &self,
         left: &Value,
         right: &Value,
@@ -283,25 +191,14 @@ impl Interpreter {
         location: SourceLocation,
     ) -> Result<Value, RuntimeError>
     where
-        F: Fn(i64, i64) -> bool,
+        F: Fn(u64, u64) -> bool,
     {
-        if let (Some(a), Some(b)) =
-            (self.coerce_to_int(left), self.coerce_to_int(right))
-        {
-            return Ok(Value::Int(if cmp(a as i64, b as i64) { 1 } else { 0 }));
-        }
-
-        match (left, right) {
-            (Value::Pointer(a), Value::Pointer(b)) => {
-                Ok(Value::Int(if cmp(*a as i64, *b as i64) { 1 } else { 0 }))
-            }
-            (Value::Pointer(a), Value::Null)
-            | (Value::Null, Value::Pointer(a)) => {
-                Ok(Value::Int(if cmp(*a as i64, 0) { 1 } else { 0 }))
-            }
-            (Value::Null, Value::Null) => {
-                Ok(Value::Int(if cmp(0, 0) { 1 } else { 0 }))
-            }
+        let address = |value: &Value| match value {
+            Value::Int(0) | Value::Char(0) => Some(0),
+            _ => value.as_pointer(),
+        };
+        match (address(left), address(right)) {
+            (Some(a), Some(b)) => Ok(Value::Int(i32::from(cmp(a, b)))),
             _ => Err(RuntimeError::TypeError {
                 expected: "comparable types".to_string(),
                 got: format!("{:?} vs {:?}", left, right),
@@ -310,45 +207,9 @@ impl Interpreter {
         }
     }
 
-    /// Applies a bitwise binary operator (`&`, `|`, `^`, `<<`, `>>`) to two numeric values.
+    /// Evaluates both operands left to right and applies `op`.
     ///
-    /// Both operands are coerced to `i32` before the operation. Returns
-    /// [`RuntimeError::TypeError`] if either operand is not numeric.
-    #[inline]
-    pub(crate) fn bitwise_op(
-        &self,
-        left: &Value,
-        right: &Value,
-        op: &BinOp,
-        location: SourceLocation,
-    ) -> Result<Value, RuntimeError> {
-        if let (Some(a), Some(b)) =
-            (self.coerce_to_int(left), self.coerce_to_int(right))
-        {
-            let result = match op {
-                BinOp::BitAnd => a & b,
-                BinOp::BitOr => a | b,
-                BinOp::BitXor => a ^ b,
-                BinOp::BitShl => a << b,
-                BinOp::BitShr => a >> b,
-                _ => unreachable!(),
-            };
-            return Ok(Value::Int(result));
-        }
-
-        Err(RuntimeError::TypeError {
-            expected: "int".to_string(),
-            got: format!("{:?} op {:?}", left, right),
-            location,
-        })
-    }
-
-    /// Dispatches a binary AST node to the appropriate operation helper.
-    ///
-    /// Compound-assignment operators (`+=`, `-=`, …) evaluate the right operand,
-    /// compute the result, and write it back through [`Self::assign_to_lvalue`].
-    /// All other operators evaluate both operands eagerly (short-circuit `&&`/`||`
-    /// are handled upstream in `evaluate_expr` and are not accepted here).
+    /// `&&` and `||` are handled in `evaluate_expr` because they short-circuit.
     pub(crate) fn evaluate_binary_op(
         &mut self,
         op: &BinOp,
@@ -356,60 +217,59 @@ impl Interpreter {
         right: &AstNode,
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
-        use BinOp::*;
-
-        match op {
-            AddAssign | SubAssign | MulAssign | DivAssign | ModAssign => {
-                let right_val = self.evaluate_expr(right)?;
-                let left_val = self.evaluate_expr(left)?;
-
-                let result = match op {
-                    AddAssign => self
-                        .checked_add_values(&left_val, &right_val, location)?,
-                    SubAssign => self
-                        .checked_sub_values(&left_val, &right_val, location)?,
-                    MulAssign => self
-                        .checked_mul_values(&left_val, &right_val, location)?,
-                    DivAssign => self
-                        .checked_div_values(&left_val, &right_val, location)?,
-                    ModAssign => self
-                        .checked_mod_values(&left_val, &right_val, location)?,
-                    _ => unreachable!(),
-                };
-
-                self.assign_to_lvalue(left, result.clone(), location)?;
-                Ok(result)
-            }
-
-            _ => {
-                let left_val = self.evaluate_expr(left)?;
-                let right_val = self.evaluate_expr(right)?;
-
-                match op {
-                    Add => self.checked_add_values(&left_val, &right_val, location),
-                    Sub => self.checked_sub_values(&left_val, &right_val, location),
-                    Mul => self.checked_mul_values(&left_val, &right_val, location),
-                    Div => self.checked_div_values(&left_val, &right_val, location),
-                    Mod => self.checked_mod_values(&left_val, &right_val, location),
-
-                    Eq => self.compare_values(&left_val, &right_val, |a, b| a == b, location),
-                    Ne => self.compare_values(&left_val, &right_val, |a, b| a != b, location),
-                    Lt => self.compare_values(&left_val, &right_val, |a, b| a < b, location),
-                    Le => self.compare_values(&left_val, &right_val, |a, b| a <= b, location),
-                    Gt => self.compare_values(&left_val, &right_val, |a, b| a > b, location),
-                    Ge => self.compare_values(&left_val, &right_val, |a, b| a >= b, location),
-
-                    And | Or => unreachable!(
-                        "Logical AND/OR must be handled in evaluate_expr for short-circuiting"
-                    ),
-
-                    BitAnd | BitOr | BitXor | BitShl | BitShr => {
-                        self.bitwise_op(&left_val, &right_val, op, location)
-                    }
-
-                    _ => unreachable!("Compound assignment should be handled above"),
-                }
-            }
+        let left_val = self.evaluate_expr(left)?;
+        let right_val = self.evaluate_expr(right)?;
+        if *op == BinOp::Comma {
+            return Ok(right_val);
         }
+
+        // Types are only needed to scale pointer arithmetic
+        if !left_val.is_pointer() && !right_val.is_pointer() {
+            let int = Type::new(BaseType::Int);
+            return self.apply_binary_op(
+                op,
+                (&left_val, &int),
+                (&right_val, &int),
+                location,
+            );
+        }
+        let left_type = self.infer_expr_type(left)?;
+        let right_type = self.infer_expr_type(right)?;
+        self.apply_binary_op(
+            op,
+            (&left_val, &left_type),
+            (&right_val, &right_type),
+            location,
+        )
+    }
+
+    /// Evaluates `lhs op= rhs`. The left operand is resolved once.
+    pub(crate) fn evaluate_compound_assignment(
+        &mut self,
+        lhs: &AstNode,
+        op: &BinOp,
+        rhs: &AstNode,
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
+        let base_op = op.compound_base().ok_or_else(|| {
+            RuntimeError::UnsupportedOperation {
+                message: format!(
+                    "Unsupported compound assignment operator: {:?}",
+                    op
+                ),
+                location,
+            }
+        })?;
+        let rhs_val = self.evaluate_expr(rhs)?;
+        let rhs_type = self.infer_expr_type(rhs)?;
+        let place = self.resolve_place(lhs)?;
+        let old = self.read_place(&place, lhs, location)?;
+        let new = self.apply_binary_op(
+            &base_op,
+            (&old, &place.ty),
+            (&rhs_val, &rhs_type),
+            location,
+        )?;
+        self.assign(&place, lhs, new, location)
     }
 }

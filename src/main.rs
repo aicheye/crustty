@@ -45,6 +45,14 @@ use ui::App;
 /// overflowing the native stack.
 const INTERPRETER_STACK_SIZE: usize = 256 * 1024 * 1024;
 
+const USAGE: &str = "\
+Usage: crustty <file.c>    Run your own C program
+       crustty default     Run the bundled example
+
+Options:
+  -h, --help       Show this help
+  -V, --version    Show the version";
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run everything on a worker thread with a large stack (see
     // INTERPRETER_STACK_SIZE). `join` propagates a panic; a returned error is
@@ -66,27 +74,23 @@ fn run_app() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Get the first argument
     let arg = if args.len() < 2 {
-        // If no arguments, check if we should run an example or show help
-        let program_name =
-            args.first().map(|s| s.as_str()).unwrap_or("crustty");
-        eprintln!("Error: No input file provided");
-        eprintln!();
-        eprintln!("Usage: {} <file.c> | <example>", program_name);
-        eprintln!();
-        eprintln!("Examples:");
-        eprintln!(
-            "  {} default                 # Run the comprehensive example",
-            program_name
-        );
-        eprintln!(
-            "  {} myprogram.c             # Run your own C program",
-            program_name
-        );
-        eprintln!();
+        eprintln!("Error: No input file provided\n\n{}", USAGE);
         std::process::exit(1);
     } else {
         &args[1]
     };
+
+    match arg.as_str() {
+        "-V" | "--version" => {
+            println!("crustty {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "-h" | "--help" => {
+            println!("{}", USAGE);
+            return Ok(());
+        }
+        _ => {}
+    }
 
     // Determine source code and filename for display
     let (source, filename) = match arg.as_str() {
@@ -173,6 +177,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Err(e) = interpreter.rewind_to_start() {
         eprintln!("Warning: Failed to rewind to start: {:?}", e);
     }
+
+    // On a panic, restore the terminal before printing the message
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        default_hook(info);
+    }));
 
     // Set up terminal
     enable_raw_mode()?;

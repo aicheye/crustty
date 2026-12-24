@@ -1,0 +1,36 @@
+# Changelog
+
+## 1.1.0
+
+### Added
+
+- Global variables, function prototypes, and several variables per declaration
+- Initializer lists and string initializers for arrays and structs
+- Multi-dimensional arrays and array parameters (`int a[]`)
+- Constant macros (`#define SIZE 10`), hex and octal literals
+- `&=`, `|=`, `^=`, `<<=`, `>>=`, the comma operator, and backward `goto`
+- `&` on array elements and struct fields
+- `printf` flags, width, and precision, plus `%i`, `%o`, `%X`, and `%p`
+- `calloc`, `puts`, `putchar`, `strlen`, `strcpy`, `strcat`, `strcmp`, `memset`, `memcpy`, `abs`
+- `--help`, `--version`, and `Ctrl+C` to quit
+
+### Fixed
+
+- Pointers use their declared type, so `p = malloc(8); p[0] = 1;` works without a cast
+- Writing an `int` through a `char *` no longer overwrites the next 3 bytes
+- Assignments, arguments, and return values convert between `int` and `char`
+- A pointer to a shadowed variable no longer changes the inner variable
+- Out-of-bounds heap writes are reported instead of changing the next block
+- Uninitialized struct fields and pointers to dead variables are reported
+- An infinite loop stops at the 1 GB history limit instead of using all memory
+- Freed memory counts as free again
+- Play mode no longer quits the program at the last step
+- Stepping back works after a runtime error
+- The interface no longer lags with very large arrays and heap blocks
+- Crashes on non-ASCII source text and on struct pointers to small heap blocks
+
+### Changed
+
+- History steps share unchanged memory
+- Reading an uninitialized struct field is an error; it used to read as 0
+- Rust 1.88 or later is required
