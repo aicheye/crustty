@@ -18,8 +18,8 @@
 //! - **Struct Layout**: Visualizes struct field layout with offsets
 
 use super::utils::{
-    address_style, aligned_line, calculate_field_offsets, max_value_width,
-    read_typed_value, render_rows, Rows, ScrollState,
+    aligned_line, calculate_field_offsets, error_index, error_line, is_error,
+    max_value_width, read_typed_value, render_rows, Rows, ScrollState,
 };
 use crate::memory::heap::{BlockState, Heap, HeapBlock};
 use crate::memory::sizeof_type;
@@ -51,7 +51,7 @@ pub struct HeapRenderData<'a, S: BuildHasher, T: BuildHasher> {
     pub previous: Option<&'a Heap>,
     pub pointer_types: &'a HashMap<u64, Type, S>,
     pub struct_defs: &'a HashMap<String, StructDef, T>,
-    pub error_address: Option<u64>,
+    pub error_memory: Option<Range<u64>>,
     pub is_focused: bool,
     pub scroll_state: &'a mut ScrollState,
 }
@@ -62,6 +62,8 @@ struct BlockView<'a> {
     block: &'a HeapBlock,
     /// `None` if the block is new or did not change
     previous: Option<&'a HeapBlock>,
+    /// Memory that the current error is about
+    error: Option<&'a Range<u64>>,
     width: usize,
 }
 
@@ -72,10 +74,18 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
     data: HeapRenderData<S, T>,
 ) {
     let allocations = data.heap.allocations();
-    // Freed blocks are kept in the heap but not shown
+    let error = data.error_memory.as_ref();
+    // A freed block is shown only if the error is about it
     let blocks: Vec<BlockView> = allocations
         .iter()
-        .filter(|(_, block)| block.state == BlockState::Allocated)
+        .filter(|(&address, block)| {
+            block.state == BlockState::Allocated
+                || error.is_some_and(|error| {
+                    // A block of 0 bytes still has an address
+                    let size = block.size.max(1) as u64;
+                    (address..address + size).contains(&error.start)
+                })
+        })
         .map(|(&address, block)| BlockView {
             address,
             block,
@@ -84,6 +94,7 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                 .and_then(|heap| heap.allocations().get(&address))
                 .filter(|old| !Arc::ptr_eq(old, block))
                 .map(Arc::as_ref),
+            error,
             width: area.width.saturating_sub(2) as usize, // borders
         })
         .collect();
@@ -111,7 +122,10 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
                     rows.push(|| "");
                 }
                 let ty = data.pointer_types.get(&view.address);
-                rows.push(|| view.header(ty, data.error_address));
+                if view.is_header_error() {
+                    rows.mark();
+                }
+                rows.push(|| view.header(ty));
                 view.add_contents(rows, ty, data.struct_defs);
             }
         },
@@ -119,18 +133,41 @@ pub fn render_heap_pane<S: BuildHasher, T: BuildHasher>(
 }
 
 impl BlockView<'_> {
-    fn header(&self, ty: Option<&Type>, error: Option<u64>) -> Line<'static> {
+    fn is_header_error(&self) -> bool {
+        self.block.state == BlockState::Tombstone
+            || is_error(self.range(0..self.block.size), false, self.error)
+    }
+
+    fn range(&self, bytes: Range<usize>) -> Range<u64> {
+        self.address + bytes.start as u64..self.address + bytes.end as u64
+    }
+
+    /// Add a row about `bytes`, which is marked if the error is about them.
+    fn push(
+        &self,
+        rows: &mut Rows,
+        bytes: &Range<usize>,
+        build: impl FnOnce() -> Vec<Span<'static>>,
+    ) {
+        let is_error = is_error(self.range(bytes.clone()), true, self.error);
+        if is_error {
+            rows.mark();
+        }
+        rows.push(|| error_line(Line::from(build()), is_error));
+    }
+
+    fn header(&self, ty: Option<&Type>) -> Line<'static> {
         let mut spans = vec![
-            Span::styled(
-                format!("0x{:08x}", self.address),
-                address_style(self.address, error),
-            ),
+            Span::styled(format!("0x{:08x}", self.address), comment()),
             Span::raw(" | "),
             Span::styled(
                 format!("{} bytes", self.block.size),
                 Style::default().fg(DEFAULT_THEME.primary),
             ),
         ];
+        if self.block.state == BlockState::Tombstone {
+            spans.push(Span::raw(", freed"));
+        }
         let changed = (0..self.block.size).filter(|&i| self.is_changed(i));
         let changed = changed.count();
         if changed > 0 {
@@ -143,7 +180,8 @@ impl BlockView<'_> {
             ty.map(Type::to_string).unwrap_or_default(),
             Style::default().fg(DEFAULT_THEME.type_name),
         );
-        aligned_line(spans, type_name, self.width)
+        let line = aligned_line(spans, type_name, self.width);
+        error_line(line, self.is_header_error())
     }
 
     /// Add the bytes of the block, split by its type if that is known.
@@ -165,16 +203,18 @@ impl BlockView<'_> {
         } else if let Some(ty) = ty.filter(|_| element_size > 0) {
             let count = size / element_size;
             let hex_width = 3 * element_size.min(BYTES_PER_ROW);
-            rows.repeat(count, |rows, i| {
+            let focus = error_index(self.address, element_size, self.error);
+            rows.repeat(count, focus, |rows, i| {
                 let start = i * element_size;
                 let bytes = start..start + element_size;
-                rows.push(|| {
+                self.push(rows, &bytes, || {
                     let mut spans = self.hex(bytes.clone(), hex_width);
-                    if let Some(value) = self.value(bytes, ty, struct_defs) {
+                    let value = self.value(bytes.clone(), ty, struct_defs);
+                    if let Some(value) = value {
                         spans.push(Span::styled("  => ", comment()));
                         spans.push(value);
                     }
-                    Line::from(spans)
+                    spans
                 });
             });
             shown = count * element_size;
@@ -183,10 +223,12 @@ impl BlockView<'_> {
         // Untyped bytes, or a rest too small for another element
         let per_row = (self.width.saturating_sub(ADDRESS_WIDTH) / 3)
             .clamp(1, BYTES_PER_ROW);
-        rows.repeat((size - shown).div_ceil(per_row), |rows, i| {
+        let rest = self.address + shown as u64;
+        let focus = error_index(rest, per_row, self.error);
+        rows.repeat((size - shown).div_ceil(per_row), focus, |rows, i| {
             let start = shown + i * per_row;
             let bytes = start..(start + per_row).min(size);
-            rows.push(|| Line::from(self.hex(bytes, 0)));
+            self.push(rows, &bytes, || self.hex(bytes.clone(), 0));
         });
     }
 
@@ -219,7 +261,8 @@ impl BlockView<'_> {
             .max()
             .unwrap_or(0);
 
-        rows.repeat(count, |rows, index| {
+        let focus = error_index(self.address, struct_size, self.error);
+        rows.repeat(count, focus, |rows, index| {
             for (name, offset, size, ty) in &fields {
                 let start = index * struct_size + offset;
                 if start >= self.block.size {
@@ -243,18 +286,18 @@ impl BlockView<'_> {
                 let note_width = 3 + label_width + 3 + max_value_width(ty);
                 let one_line = ADDRESS_WIDTH + hex_width + 2 + note_width;
                 if one_line <= self.width.saturating_sub(2) {
-                    rows.push(|| {
+                    self.push(rows, &bytes, || {
                         let mut spans = self.hex(bytes.clone(), hex_width);
                         spans.push(Span::raw("  "));
                         spans.extend(note());
-                        Line::from(spans)
+                        spans
                     });
                 } else {
-                    rows.push(|| Line::from(self.hex(bytes.clone(), 0)));
-                    rows.push(|| {
+                    self.push(rows, &bytes, || self.hex(bytes.clone(), 0));
+                    self.push(rows, &bytes, || {
                         let mut spans = vec![Span::raw(" ".repeat(10))];
                         spans.extend(note());
-                        Line::from(spans)
+                        spans
                     });
                 }
             }

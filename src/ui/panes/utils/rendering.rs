@@ -13,11 +13,12 @@ use ratatui::{
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasher;
+use std::ops::Range;
 
 pub(crate) struct RenderCtx<'s, S: BuildHasher> {
     pub struct_defs: &'s HashMap<String, StructDef, S>,
     pub content_width: usize,
-    pub error_address: Option<u64>,
+    pub error_memory: Option<Range<u64>>,
 }
 
 /// What a value is called in its row.
@@ -51,15 +52,43 @@ pub(crate) fn aligned_line(
     Line::from(left)
 }
 
-/// Style of an address, which is red if it is the one an error is about.
-pub(crate) fn address_style(address: u64, error: Option<u64>) -> Style {
-    if error == Some(address) {
-        Style::default()
-            .fg(DEFAULT_THEME.error)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(DEFAULT_THEME.comment)
+/// Whether an error is about the row of the value at `range`. `is_leaf` means
+/// the value has no rows of its own for its parts.
+pub(crate) fn is_error(
+    range: Range<u64>,
+    is_leaf: bool,
+    error: Option<&Range<u64>>,
+) -> bool {
+    error.is_some_and(|error| {
+        let holds = range.start <= error.start && error.end <= range.end;
+        range == *error || (is_leaf && holds)
+    })
+}
+
+/// The array element that holds the start of `error`, if it is after `start`.
+pub(crate) fn error_index(
+    start: u64,
+    element_size: usize,
+    error: Option<&Range<u64>>,
+) -> Option<usize> {
+    let offset = error?.start.checked_sub(start)?;
+    offset.checked_div(element_size as u64).map(|i| i as usize)
+}
+
+/// Draw a line like the source line of an error if `is_error`.
+pub(crate) fn error_line(
+    mut line: Line<'static>,
+    is_error: bool,
+) -> Line<'static> {
+    if is_error {
+        for span in &mut line.spans {
+            span.style = Style::default()
+                .bg(DEFAULT_THEME.error)
+                .fg(DEFAULT_THEME.inverse_fg)
+                .add_modifier(Modifier::BOLD);
+        }
     }
+    line
 }
 
 /// Where a value is and how to present it.
@@ -84,17 +113,26 @@ pub(crate) fn add_value<S: BuildHasher>(
     ctx: &RenderCtx<S>,
 ) {
     let fg = Style::default().fg(DEFAULT_THEME.fg);
+    let is_leaf = !matches!(value, Value::Array(_) | Value::Struct(_));
+    let error = ctx.error_memory.as_ref();
+    let is_error = error.is_some() && {
+        let size = sizeof_type(entry.ty, ctx.struct_defs) as u64;
+        is_error(entry.address..entry.address + size, is_leaf, error)
+    };
+    if is_error {
+        rows.mark();
+    }
     rows.push(|| {
         let mut spans = vec![
             Span::styled(
                 format!("0x{:08x} ", entry.address),
-                address_style(entry.address, ctx.error_address),
+                Style::default().fg(DEFAULT_THEME.comment),
             ),
             Span::raw("  ".repeat(entry.indent)),
             Span::styled(format!("{} ", entry.label), fg),
             Span::styled(": ", fg),
         ];
-        if !matches!(value, Value::Array(_) | Value::Struct(_)) {
+        if is_leaf {
             spans.extend(format_value_styled(value, ctx.struct_defs, 0));
         }
         spans.push(Span::styled(
@@ -105,17 +143,19 @@ pub(crate) fn add_value<S: BuildHasher>(
             entry.ty.to_string(),
             Style::default().fg(DEFAULT_THEME.type_name),
         );
-        aligned_line(spans, type_name, ctx.content_width)
+        let line = aligned_line(spans, type_name, ctx.content_width);
+        error_line(line, is_error)
     });
 
     match value {
         Value::Array(elements) if !entry.ty.array_dims.is_empty() => {
             let ty = entry.ty.element_type();
-            let size = sizeof_type(&ty, ctx.struct_defs) as u64;
-            rows.repeat(elements.len(), |rows, index| {
+            let size = sizeof_type(&ty, ctx.struct_defs);
+            let focus = error_index(entry.address, size, error);
+            rows.repeat(elements.len(), focus, |rows, index| {
                 let element = Entry {
                     label: Label::Index(index),
-                    address: entry.address + index as u64 * size,
+                    address: entry.address + (index * size) as u64,
                     ty: &ty,
                     note: "",
                     indent: entry.indent + 1,

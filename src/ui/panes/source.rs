@@ -243,7 +243,7 @@ pub fn render_source_pane(
                         .add_modifier(Modifier::BOLD),
                     Style::default()
                         .bg(DEFAULT_THEME.error)
-                        .fg(ratatui::style::Color::White) // White text on red for visibility
+                        .fg(DEFAULT_THEME.inverse_fg)
                         .add_modifier(Modifier::BOLD),
                 )
             } else if is_scanf && is_current {
@@ -254,7 +254,7 @@ pub fn render_source_pane(
                         .add_modifier(Modifier::BOLD),
                     Style::default()
                         .bg(DEFAULT_THEME.secondary)
-                        .fg(ratatui::style::Color::Black) // Black text on orange for visibility
+                        .fg(DEFAULT_THEME.inverse_fg)
                         .add_modifier(Modifier::BOLD),
                 )
             } else if is_current {

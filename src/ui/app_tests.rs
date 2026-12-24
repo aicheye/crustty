@@ -127,11 +127,87 @@ fn an_error_is_shown_and_cleared_when_stepping_back() {
         Screen::new("int main() {\n  int a[2];\n  a[0] = 1;\n  a[2] = 1;\n}");
     screen.press(KeyCode::Enter);
     screen.press(KeyCode::Right);
-    screen.assert_shows("Buffer overrun at line 4");
+    screen.assert_shows("Buffer overrun: index 2, size 2 ");
     assert_eq!(screen.highlighted_line(), Some(4));
     screen.press(KeyCode::Left);
     assert_eq!(screen.highlighted_line(), Some(3));
     assert!(!screen.text().contains("Buffer overrun"));
+}
+
+/// The marked rows of the stack and heap panes after running into the error.
+fn marked_memory(source: &str) -> Vec<String> {
+    let mut screen = Screen::new(source);
+    screen.press(KeyCode::Enter);
+    assert!(screen.app.error_state.is_none());
+    screen.press(KeyCode::Right);
+    assert!(screen.app.error_state.is_some(), "{}", screen.text());
+    let is_marked =
+        |y: &u16| screen.buffer()[(84, *y)].bg == DEFAULT_THEME.error;
+    let row = |y| {
+        (81..159)
+            .map(|x| screen.buffer()[(x, y)].symbol())
+            .collect()
+    };
+    let words =
+        |row: String| row.split_whitespace().collect::<Vec<_>>().join(" ");
+    (0..39).filter(is_marked).map(row).map(words).collect()
+}
+
+#[test]
+fn errors_mark_their_memory() {
+    for (source, expected) in [
+        (
+            "int main() { int a[3] = {1, 2, 3}; a[3] = 1; }",
+            &["0x00000004 a : int[3]"][..],
+        ),
+        (
+            "int main() { int a[2][2] = {{1, 2}, {3, 4}}; a[1][2] = 1; }",
+            &["0x0000000c [1] : int[2]"],
+        ),
+        (
+            "int main() { int a[3]; a[0] = 1; return a[1]; }",
+            &["0x00000008 [1] : [uninit] int"],
+        ),
+        (
+            "struct N { int v; struct N *next; };
+             int main() { struct N n = {1, NULL}; return n.next->v; }",
+            &["0x00000008 .next : NULL struct N*"],
+        ),
+        (
+            "int main() { int *p = malloc(8); p[2] = 5; }",
+            &["0x7fff0000 | 8 bytes int"],
+        ),
+        (
+            "int main() { int *p = malloc(8); p[0] = 1; return p[1]; }",
+            &["0x7fff0004: ?? ?? ?? ?? => [uninit]"],
+        ),
+        (
+            "int main() { int *p = malloc(8); p[1] = 1; free(p); return p[1]; }",
+            &["0x7fff0000 | 8 bytes, freed int", "0x7fff0004: 01 00 00 00 => 1"],
+        ),
+        (
+            "int main() { int *p = malloc(0); free(p); free(p); }",
+            &["0x7fff0000 | 0 bytes, freed int"],
+        ),
+        (
+            "int main() { int x = 1; free(&x); }",
+            &["0x00000004 x : 1 int"],
+        ),
+        ("int main() { int x = 1; return x / 0; }", &[]),
+    ] {
+        assert_eq!(marked_memory(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn an_error_scrolls_to_its_memory() {
+    let rows = marked_memory(
+        "int main() { int a[500]; int b[500]; int *p = malloc(4000); return a[250] + p[700]; }",
+    );
+    assert_eq!(rows, ["0x000003ec [250] : [uninit] int"]);
+    let rows =
+        marked_memory("int main() { int *p = malloc(4000); return p[700]; }");
+    assert_eq!(rows, ["0x7fff0af0: ?? ?? ?? ?? => [uninit]"]);
 }
 
 #[test]
@@ -255,39 +331,31 @@ fn scanf_input_is_typed_into_the_terminal_pane() {
 }
 
 #[test]
-fn a_saved_run_opens_where_it_was_saved() {
-    let source = "int main() {\n  int a;\n  int b;\n  scanf(\"%d %d\", &a, &b);\n  printf(\"%d\\n\", a * b);\n  return 0;\n}";
-    let name = format!("crustty-app-test-{}.crustty", std::process::id());
-    let path = std::env::temp_dir().join(name);
+fn key_hints_stay_in_place() {
+    let mut screen =
+        Screen::new("int main() {\n  int x = 1;\n  x = 2;\n  return 0;\n}");
+    let hints = |screen: &Screen| {
+        let row = screen.row(39);
+        row[row.find("←/→").unwrap()..].to_string()
+    };
+    let column = |screen: &Screen| {
+        (0..160).find(|&x| screen.buffer()[(x, 39)].symbol() == "←")
+    };
+    let start = (column(&screen), hints(&screen));
+    screen.assert_shows("START");
 
-    let mut screen = Screen::new(source);
-    screen.app.program_name = "area.c".to_string();
-    screen.app.save_path = Some(path.clone());
-    screen.press(KeyCode::Enter);
-    for key in "6 7\n".chars() {
-        screen.press(match key {
-            '\n' => KeyCode::Enter,
-            key => KeyCode::Char(key),
-        });
+    // Play, pause, the middle, and the end
+    screen.press(KeyCode::Char(' '));
+    screen.assert_shows("PLAYING");
+    assert_eq!((column(&screen), hints(&screen)), start);
+    screen.app.last_space_press -= Duration::from_secs(1);
+    screen.press(KeyCode::Char(' '));
+    assert!(!screen.text().contains("PLAYING"));
+    for key in [KeyCode::Right, KeyCode::Enter] {
+        screen.press(key);
+        assert_eq!((column(&screen), hints(&screen)), start);
     }
-    screen.press(KeyCode::Right);
-    screen.press(KeyCode::Char('w'));
-    assert!(screen.app.status_message.starts_with("Saved to"));
-
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let run = SavedRun::parse(&text).unwrap();
-    assert_eq!((run.name.as_str(), run.input.as_str()), ("area.c", "6 7"));
-
-    let mut opened = Screen::new(&run.source);
-    let _ = opened.app.interpreter.rerun_with_input(run.input);
-    opened.app.open_at(run.step);
-    opened.draw();
-    screen.app.status_message = opened.app.status_message.clone();
-    screen.draw();
-    assert_eq!(opened.text(), screen.text());
-    opened.press(KeyCode::Enter);
-    opened.assert_shows("42");
+    screen.assert_shows("END");
 }
 
 #[test]

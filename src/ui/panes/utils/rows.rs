@@ -23,16 +23,27 @@ pub struct ScrollState {
     pub prev_item_count: usize,
     /// Rows that fit in the pane
     pub page: usize,
+    /// Marked row in the last frame, to scroll to a new one once
+    marked: Option<usize>,
 }
 
 impl ScrollState {
     /// Fit the position to the content. New content scrolls into view at the
-    /// bottom; otherwise the position chosen by the user is kept.
-    fn update(&mut self, total: usize, visible: usize) {
+    /// bottom, and so does a newly marked row. Otherwise the position chosen by
+    /// the user is kept.
+    fn update(&mut self, total: usize, visible: usize, marked: Option<usize>) {
         let max_offset = total.saturating_sub(visible);
         if total > self.prev_item_count {
             self.offset = max_offset;
         }
+        let is_visible =
+            |row| (self.offset..self.offset + visible).contains(&row);
+        if let Some(row) = marked.filter(|&row| !is_visible(row)) {
+            if marked != self.marked {
+                self.offset = row.saturating_sub(visible / 2);
+            }
+        }
+        self.marked = marked;
         self.offset = self.offset.min(max_offset);
         self.prev_item_count = total;
         self.page = visible;
@@ -43,6 +54,7 @@ impl ScrollState {
 pub(crate) struct Rows<'a> {
     window: Range<usize>,
     next: usize,
+    marked: Option<usize>,
     items: Vec<ListItem<'a>>,
 }
 
@@ -51,6 +63,7 @@ impl<'a> Rows<'a> {
         Rows {
             window,
             next: 0,
+            marked: None,
             items: Vec::new(),
         }
     }
@@ -63,11 +76,17 @@ impl<'a> Rows<'a> {
         self.next += 1;
     }
 
+    /// Mark the next row as the one to scroll to. The first mark counts.
+    pub fn mark(&mut self) {
+        self.marked.get_or_insert(self.next);
+    }
+
     /// Add `count` elements with `add(rows, index)`. Every element must have
-    /// the same number of rows.
+    /// the same number of rows. `focus` is the element that may have a mark.
     pub fn repeat(
         &mut self,
         count: usize,
+        focus: Option<usize>,
         mut add: impl FnMut(&mut Self, usize),
     ) {
         if count == 0 {
@@ -77,6 +96,15 @@ impl<'a> Rows<'a> {
         add(&mut counter, 0);
         let size = counter.next;
         let start = self.next;
+        if let Some(index) = focus.filter(|&index| index < count) {
+            if index > 0 {
+                counter = Rows::new(0..0);
+                add(&mut counter, index);
+            }
+            if let Some(row) = counter.marked {
+                self.marked.get_or_insert(start + index * size + row);
+            }
+        }
         let hidden = self.window.start.saturating_sub(start);
         if let Some(first) = hidden.checked_div(size) {
             let end = self.window.end.saturating_sub(start).div_ceil(size);
@@ -102,7 +130,7 @@ pub(crate) fn render_rows<'a>(
     let mut counter = Rows::new(0..0);
     content(&mut counter);
     let total = counter.next;
-    scroll.update(total, visible);
+    scroll.update(total, visible, counter.marked);
 
     let end = scroll.offset + visible;
     let mut rows = Rows::new(scroll.offset..end);
@@ -139,7 +167,7 @@ mod tests {
             names.push("header".to_string());
             ""
         });
-        rows.repeat(count, |rows, i| {
+        rows.repeat(count, None, |rows, i| {
             rows.push(|| {
                 names.push(format!("{i}a"));
                 ""
@@ -166,15 +194,42 @@ mod tests {
     #[test]
     fn scrolling_follows_new_rows_and_keeps_the_position() {
         let mut scroll = ScrollState::default();
-        scroll.update(100, 10);
+        scroll.update(100, 10, None);
         assert_eq!(scroll.offset, 90);
         scroll.offset = 20;
-        scroll.update(100, 10);
+        scroll.update(100, 10, None);
         assert_eq!(scroll.offset, 20);
         scroll.offset = 95;
-        scroll.update(50, 10);
+        scroll.update(50, 10, None);
         assert_eq!(scroll.offset, 40);
-        scroll.update(5, 10);
+        scroll.update(5, 10, None);
         assert_eq!(scroll.offset, 0);
+    }
+
+    #[test]
+    fn scrolling_goes_to_a_new_mark_once() {
+        let mut scroll = ScrollState::default();
+        scroll.update(100, 10, Some(30));
+        assert_eq!(scroll.offset, 25);
+        scroll.offset = 0;
+        scroll.update(100, 10, Some(30));
+        assert_eq!(scroll.offset, 0);
+        scroll.update(100, 10, None);
+        scroll.update(100, 10, Some(30));
+        assert_eq!(scroll.offset, 25);
+    }
+
+    #[test]
+    fn a_mark_off_screen_is_found() {
+        let mut rows = Rows::new(0..0);
+        rows.push(|| "");
+        rows.repeat(1_000_000, Some(500), |rows, i| {
+            rows.push(|| "");
+            if i == 500 {
+                rows.mark();
+            }
+            rows.push(|| "");
+        });
+        assert_eq!((rows.marked, rows.next), (Some(1002), 2_000_001));
     }
 }

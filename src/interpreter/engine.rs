@@ -307,11 +307,6 @@ impl Interpreter {
         self.stdin_closed = true;
     }
 
-    /// All input given so far.
-    pub fn input(&self) -> String {
-        self.stdin_tokens.join(" ")
-    }
-
     /// Heap blocks the program has not freed, as `(address, size)`. String
     /// literals are left out because a program cannot free them.
     pub fn unfreed_blocks(&self) -> Vec<(u64, usize)> {
@@ -723,7 +718,7 @@ impl Interpreter {
     }
 
     /// Jump to a snapshot by index, or to the last one if there are fewer
-    pub fn jump_to(&mut self, step: usize) {
+    fn jump_to(&mut self, step: usize) {
         let last = self.snapshot_manager.len().saturating_sub(1);
         let snapshot = self.snapshot_manager.get(step.min(last)).cloned();
         if let Some(snapshot) = snapshot {
@@ -752,26 +747,14 @@ impl Interpreter {
         }
     }
 
-    /// Convert a heap string error into the appropriate RuntimeError variant.
-    /// Detects use-after-free errors and produces `RuntimeError::UseAfterFree`
-    /// instead of the generic `InvalidMemoryOperation`.
+    /// Convert the error of a heap access at `address`.
     pub(crate) fn map_heap_error(
         error: String,
+        address: u64,
         location: SourceLocation,
     ) -> RuntimeError {
-        if let Some(uaf_pos) = error.find("Use-after-free: address 0x") {
-            // Parse address from "Use-after-free: address 0x{hex} has been freed"
-            let hex_start = uaf_pos + "Use-after-free: address 0x".len();
-            let hex_str = &error[hex_start..];
-            let hex_end = hex_str
-                .find(|c: char| !c.is_ascii_hexdigit())
-                .unwrap_or(hex_str.len());
-            if let Ok(addr) = u64::from_str_radix(&hex_str[..hex_end], 16) {
-                return RuntimeError::UseAfterFree {
-                    address: addr,
-                    location,
-                };
-            }
+        if error.starts_with("Use-after-free") {
+            return RuntimeError::UseAfterFree { address, location };
         }
         RuntimeError::InvalidMemoryOperation {
             message: error,

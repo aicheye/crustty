@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- Saving a run with `w`, and opening `.crustty` files
+
+### Added
+
+- An error marks the memory it is about, and scrolls to it. After a
+  use-after-free or double free, the freed block is shown again
+
+### Changed
+
+- Error messages are shorter, and have more room in the status bar
+- For users of the Rust library: `saved_run` is gone, and some `RuntimeError`
+  variants have new fields
+
+### Fixed
+
+- The keys in the status bar no longer move when you play or pause
+- The keys in the status bar are readable with every terminal color scheme
+
 ## 1.2.0
 
 ### Added

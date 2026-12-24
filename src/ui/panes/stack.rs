@@ -39,6 +39,7 @@ use ratatui::{
 };
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Data needed to render the stack pane
@@ -48,7 +49,7 @@ pub struct StackRenderData<'a, S: BuildHasher, T: BuildHasher> {
     pub source_code: &'a str,
     pub return_value: Option<&'a Value>,
     pub function_defs: &'a HashMap<String, Arc<FunctionDef>, T>,
-    pub error_address: Option<u64>,
+    pub error_memory: Option<Range<u64>>,
     pub is_focused: bool,
     pub scroll_state: &'a mut ScrollState,
 }
@@ -63,7 +64,7 @@ pub fn render_stack_pane<S: BuildHasher, T: BuildHasher>(
     let ctx = RenderCtx {
         struct_defs: data.struct_defs,
         content_width: width,
-        error_address: data.error_address,
+        error_memory: data.error_memory,
     };
     let frames = data.stack.frames();
 

@@ -55,10 +55,7 @@ At a `scanf`, type the input and press `Enter`. Then keep stepping with `→`.
 
 ![A program waiting for a number at a scanf](docs/input.png)
 
-## Save a run
-
-Press `w` to save the program, its input and the current step to a file. Open it
-later, or send it to someone, with `crustty file.crustty`.
+## Run without the screen
 
 To only see the output and any error, run `crustty --no-ui file.c`.
 

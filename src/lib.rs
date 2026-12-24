@@ -19,8 +19,7 @@
 //!    [`memory::heap::Heap`].
 //! 4. [`snapshot`] — snapshot history with configurable memory limit and a
 //!    [`snapshot::MockTerminal`] that records `printf` output.
-//! 5. [`saved_run`] — saves a program, its input, and the current step to a file.
-//! 6. [`ui`] — ratatui-based TUI; not part of the stable library API.
+//! 5. [`ui`] — ratatui-based TUI; not part of the stable library API.
 //!
 //! ## Supported C subset
 //!
@@ -34,6 +33,5 @@
 pub mod interpreter;
 pub mod memory;
 pub mod parser;
-pub mod saved_run;
 pub mod snapshot;
 pub mod ui;

@@ -163,6 +163,7 @@ fn char_array(
         return Err(RuntimeError::BufferOverrun {
             index: text.len() - 1,
             size: len,
+            memory: None,
             location,
         });
     }

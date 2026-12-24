@@ -9,7 +9,6 @@ Only remember two keys: `→` runs a line, `←` goes back.
 | move through a program | [Keys](#keys) |
 | understand what is on the screen | [Screen](#screen) |
 | type input for `scanf` | [Input](#input) |
-| save a run, or share it | [Saved runs](#saved-runs) |
 | know what an error means | [Errors](#errors) |
 | check that my C will run | [Supported C](#supported-c) |
 | fix a problem | [Troubleshooting](#troubleshooting) |
@@ -20,7 +19,6 @@ Only remember two keys: `→` runs a line, `←` goes back.
 |---|---|
 | `crustty file.c` | runs your program |
 | `crustty default` | runs the bundled example |
-| `crustty file.crustty` | opens a [saved run](#saved-runs) |
 | `crustty --no-ui file.c` | prints the output and any error, without the screen |
 | `crustty --help` | shows the commands |
 
@@ -49,7 +47,6 @@ returns, or 1 after an error. A note says if heap memory was never freed.
 | `↑` `↓` | scroll that pane |
 | `PgUp` `PgDn` | scroll that pane by a page |
 | `Home` `End` | go to its top, its bottom |
-| `w` | [save the run](#saved-runs) |
 | `q` `Ctrl+C` | quit |
 
 ## Screen
@@ -85,21 +82,14 @@ that has no value yet, and green bytes are the ones the last step changed.
 `Esc` or `←` steps back out of the prompt. Your answers are kept when you step
 back, so to give different ones, quit and start again.
 
-## Saved runs
-
-Press `w` to save the program, its input and the current step. `list.c` is saved
-as `list.crustty` next to it, over the earlier saved run if there is one. The
-message at the bottom says where.
-
-`crustty list.crustty` opens it at the same step. The file holds the program too,
-so it is all someone else needs.
-
 ## Errors
 
 ![The program stopped at a use-after-free](error.png)
 
-When a line goes wrong, it turns red and the message is at the bottom. Press `←`
-to see what led to it. To go straight to an error, press `Enter`, then `→`.
+When a line goes wrong, it turns red and the message is at the bottom. The memory
+it is about turns red too, such as the array that is too small or the block you
+already freed. Press `←` to see what led to it. To go straight to an error, press
+`Enter`, then `→`.
 
 | Message | Usually means |
 |---|---|

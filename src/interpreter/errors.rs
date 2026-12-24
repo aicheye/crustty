@@ -14,6 +14,7 @@
 
 use crate::parser::ast::SourceLocation;
 use std::fmt;
+use std::ops::Range;
 
 /// Runtime errors that can occur during execution
 #[derive(Debug, Clone)]
@@ -26,12 +27,18 @@ pub enum RuntimeError {
     },
 
     /// Null pointer dereference
-    NullDereference { location: SourceLocation },
+    NullDereference {
+        /// Where the null pointer is stored, if it is stored
+        address: Option<u64>,
+        location: SourceLocation,
+    },
 
     /// Buffer overrun (array index out of bounds or invalid pointer offset)
     BufferOverrun {
         index: usize,
         size: usize,
+        /// The array or block that is too small
+        memory: Option<Range<u64>>,
         location: SourceLocation,
     },
 
@@ -201,7 +208,7 @@ impl RuntimeError {
     pub fn location(&self) -> Option<&SourceLocation> {
         match self {
             RuntimeError::UninitializedRead { location, .. } => Some(location),
-            RuntimeError::NullDereference { location } => Some(location),
+            RuntimeError::NullDereference { location, .. } => Some(location),
             RuntimeError::BufferOverrun { location, .. } => Some(location),
             RuntimeError::ConstModification { location, .. } => Some(location),
             RuntimeError::IntegerOverflow { location, .. } => Some(location),
@@ -241,230 +248,141 @@ impl RuntimeError {
             RuntimeError::NoMainFunction => None,
         }
     }
-}
 
-impl fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// The addresses of the memory this error is about, if any.
+    pub fn memory(&self) -> Option<Range<u64>> {
+        let address = match self {
+            RuntimeError::BufferOverrun { memory, .. } => {
+                return memory.clone();
+            }
+            RuntimeError::UninitializedRead { address, .. }
+            | RuntimeError::NullDereference { address, .. } => (*address)?,
+            RuntimeError::UseAfterFree { address, .. }
+            | RuntimeError::DoubleFree { address, .. }
+            | RuntimeError::InvalidFree { address, .. } => *address,
+            _ => return None,
+        };
+        Some(address..address + 1)
+    }
+
+    /// What went wrong, without the line. Kept short to fit the status bar.
+    pub fn message(&self) -> String {
         match self {
-            RuntimeError::UninitializedRead { var, location, .. } => {
-                write!(
-                    f,
-                    "Read from uninitialized variable '{}' at line {}",
-                    var, location.line
-                )
+            RuntimeError::UninitializedRead { var, .. } => {
+                format!("Read from uninitialized variable '{}'", var)
             }
-            RuntimeError::NullDereference { location } => {
-                write!(f, "Null pointer dereference at line {}", location.line)
+            RuntimeError::NullDereference { .. } => {
+                "Null pointer dereference".to_string()
             }
-            RuntimeError::BufferOverrun {
-                index,
-                size,
-                location,
-            } => {
-                write!(
-                    f,
-                    "Buffer overrun at line {}: index {} out of bounds for size {}",
-                    // Negative indexes are stored wrapped
-                    location.line, *index as isize, size
-                )
+            // Negative indexes are stored wrapped
+            RuntimeError::BufferOverrun { index, size, .. } => format!(
+                "Buffer overrun: index {}, size {}",
+                *index as isize, size
+            ),
+            RuntimeError::ConstModification { var, .. } => {
+                format!("Attempted to modify const variable '{}'", var)
             }
-            RuntimeError::ConstModification { var, location } => {
-                write!(
-                    f,
-                    "Attempted to modify const variable '{}' at line {}",
-                    var, location.line
-                )
+            RuntimeError::IntegerOverflow { operation, .. } => {
+                format!("Integer overflow in operation: {}", operation)
             }
-            RuntimeError::IntegerOverflow {
-                operation,
-                location,
-            } => {
-                write!(
-                    f,
-                    "Integer overflow in operation: {} at line {}",
-                    operation, location.line
-                )
+            RuntimeError::OutOfMemory { requested, limit } => format!(
+                "Out of memory: requested {} bytes, limit is {}",
+                requested, limit
+            ),
+            RuntimeError::SnapshotLimitExceeded { .. } => {
+                "Snapshot memory limit exceeded (infinite loop?)".to_string()
             }
-            RuntimeError::OutOfMemory { requested, limit } => {
-                write!(
-                    f,
-                    "Out of memory: requested {} bytes, limit is {}",
-                    requested, limit
-                )
+            RuntimeError::UseAfterFree { address, .. } => {
+                format!("Use-after-free: address 0x{:x}", address)
             }
-            RuntimeError::SnapshotLimitExceeded { current, limit } => {
-                write!(
-                    f,
-                    "Snapshot memory limit exceeded: {} bytes used, limit is {} (the program may contain an infinite loop)",
-                    current, limit
-                )
+            RuntimeError::DoubleFree { address, .. } => {
+                format!("Double free: address 0x{:x}", address)
             }
-            RuntimeError::UseAfterFree { address, location } => {
-                write!(
-                    f,
-                    "Use-after-free: address 0x{:x} at line {}",
-                    address, location.line
-                )
+            RuntimeError::InvalidFree { address, .. } => {
+                format!("Invalid free: address 0x{:x}", address)
             }
-            RuntimeError::DoubleFree { address, location } => {
-                write!(
-                    f,
-                    "Double free at address 0x{:x} at line {}",
-                    address, location.line
-                )
+            RuntimeError::UndefinedFunction { name, .. } => {
+                format!("Undefined function '{}'", name)
             }
-            RuntimeError::InvalidFree { address, location } => {
-                write!(
-                    f,
-                    "Invalid free: address 0x{:x} at line {}",
-                    address, location.line
-                )
+            RuntimeError::UndefinedVariable { name, .. } => {
+                format!("Undefined variable '{}'", name)
             }
-            RuntimeError::UndefinedFunction { name, location } => {
-                write!(
-                    f,
-                    "Undefined function '{}' at line {}",
-                    name, location.line
-                )
+            RuntimeError::TypeError { expected, got, .. } => {
+                format!("Type error: expected {}, got {}", expected, got)
             }
-            RuntimeError::UndefinedVariable { name, location } => {
-                write!(
-                    f,
-                    "Undefined variable '{}' at line {}",
-                    name, location.line
-                )
+            RuntimeError::InvalidPrintfFormat { message, .. } => {
+                format!("Invalid printf format: {}", message)
             }
-            RuntimeError::TypeError {
-                expected,
-                got,
-                location,
-            } => {
-                write!(
-                    f,
-                    "Type error at line {}: expected {}, got {}",
-                    location.line, expected, got
-                )
-            }
-            RuntimeError::InvalidPrintfFormat { message, location } => {
-                write!(
-                    f,
-                    "Invalid printf format at line {}: {}",
-                    location.line, message
-                )
-            }
-            RuntimeError::NoStackFrame { location } => {
-                write!(f, "No stack frame available at line {}", location.line)
+            RuntimeError::NoStackFrame { .. } => {
+                "No stack frame available".to_string()
             }
             RuntimeError::NoMainFunction => {
-                write!(f, "No main() function found")
+                "No main() function found".to_string()
             }
-            RuntimeError::DivisionError {
-                operation,
-                location,
-            } => {
-                write!(f, "{} at line {}", operation, location.line)
-            }
+            RuntimeError::DivisionError { operation, .. } => operation.clone(),
             RuntimeError::ArgumentCountMismatch {
                 function,
                 expected,
                 got,
-                location,
-            } => {
-                write!(
-                    f,
-                    "Function '{}' expects {} argument{}, got {} at line {}",
-                    function,
-                    expected,
-                    if *expected == 1 { "" } else { "s" },
-                    got,
-                    location.line
-                )
-            }
+                ..
+            } => format!(
+                "Function '{}' expects {} argument{}, got {}",
+                function,
+                expected,
+                if *expected == 1 { "" } else { "s" },
+                got
+            ),
             RuntimeError::InvalidPointer {
                 message,
-                address,
-                location,
-            } => {
-                if let Some(addr) = address {
-                    write!(
-                        f,
-                        "Invalid pointer at 0x{:x}: {} at line {}",
-                        addr, message, location.line
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Invalid pointer: {} at line {}",
-                        message, location.line
-                    )
-                }
+                address: Some(address),
+                ..
+            } => format!("Invalid pointer 0x{:x}: {}", address, message),
+            RuntimeError::InvalidPointer { message, .. } => {
+                format!("Invalid pointer: {}", message)
             }
-            RuntimeError::InvalidFrameDepth { location } => {
-                write!(f, "Invalid stack frame depth at line {}", location.line)
+            RuntimeError::InvalidFrameDepth { .. } => {
+                "Invalid stack frame depth".to_string()
             }
             RuntimeError::MissingStructField {
                 struct_name,
                 field_name,
-                location,
+                ..
             } => {
-                write!(
-                    f,
-                    "'{}' does not have field '{}' at line {}",
-                    struct_name, field_name, location.line
-                )
+                format!("'{}' has no field '{}'", struct_name, field_name)
             }
-            RuntimeError::StructNotDefined { name, location } => {
-                write!(
-                    f,
-                    "Struct '{}' is not defined at line {}",
-                    name, location.line
-                )
+            RuntimeError::StructNotDefined { name, .. } => {
+                format!("Struct '{}' is not defined", name)
             }
-            RuntimeError::UnsupportedOperation { message, location } => {
-                write!(
-                    f,
-                    "Unsupported operation: {} at line {}",
-                    message, location.line
-                )
+            RuntimeError::UnsupportedOperation { message, .. } => {
+                format!("Unsupported operation: {}", message)
             }
-            RuntimeError::InvalidMemoryOperation { message, location } => {
-                write!(
-                    f,
-                    "Memory operation failed: {} at line {}",
-                    message, location.line
-                )
+            RuntimeError::InvalidMemoryOperation { message, .. }
+            | RuntimeError::HistoryOperationFailed { message, .. } => {
+                message.clone()
             }
-            RuntimeError::InvalidString { message, location } => {
-                write!(
-                    f,
-                    "Invalid string: {} at line {}",
-                    message, location.line
-                )
+            RuntimeError::InvalidString { message, .. } => {
+                format!("Invalid string: {}", message)
             }
-            RuntimeError::InvalidMallocSize { size, location } => {
-                write!(
-                    f,
-                    "Invalid malloc size: {} (must not be negative) at line {}",
-                    size, location.line
-                )
+            RuntimeError::InvalidMallocSize { size, .. } => {
+                format!("Invalid malloc size: {}", size)
             }
-            RuntimeError::HistoryOperationFailed { message, location } => {
-                write!(
-                    f,
-                    "History operation failed: {} at line {}",
-                    message, location.line
-                )
+            RuntimeError::ScanfNeedsInput { .. } => {
+                "scanf needs input".to_string()
             }
-            RuntimeError::ScanfNeedsInput { location } => {
-                write!(f, "scanf needs input at line {}", location.line)
-            }
-            RuntimeError::StackOverflow { limit, location } => {
-                write!(
-                    f,
-                    "Stack overflow at line {}: call depth exceeded limit of {} (likely unbounded recursion)",
-                    location.line, limit
-                )
-            }
+            RuntimeError::StackOverflow { limit, .. } => format!(
+                "Stack overflow: over {} calls deep (endless recursion?)",
+                limit
+            ),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message())?;
+        match self.location() {
+            Some(location) => write!(f, " at line {}", location.line),
+            None => Ok(()),
         }
     }
 }

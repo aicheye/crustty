@@ -1,9 +1,10 @@
 //! Status bar rendering with keybindings and state indicators
 
+use crate::ui::app::ErrorState;
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
-    layout::{Alignment, Rect},
-    style::{Color, Modifier, Style},
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
@@ -14,7 +15,7 @@ pub struct StatusRenderData<'a> {
     pub message: &'a str,
     pub current_step: usize,
     pub total_steps: Option<usize>,
-    pub error_state: Option<&'a crate::ui::app::ErrorState>,
+    pub error_state: Option<&'a ErrorState>,
     pub is_playing: bool,
     pub is_scanf_input: bool,
 }
@@ -27,15 +28,6 @@ pub fn render_status_bar(
     area: Rect,
     data: StatusRenderData,
 ) {
-    // Split status bar into left and right
-    let layout = ratatui::layout::Layout::default()
-        .direction(ratatui::layout::Direction::Horizontal)
-        .constraints([
-            ratatui::layout::Constraint::Percentage(50),
-            ratatui::layout::Constraint::Percentage(50),
-        ])
-        .split(area);
-
     // Left side: Step info and status
     let step_text = if data.error_state.is_some() {
         format!(" Step {}/? ", data.current_step + 1)
@@ -57,7 +49,7 @@ pub fn render_status_bar(
                 } else {
                     DEFAULT_THEME.primary
                 })
-                .fg(Color::Black)
+                .fg(DEFAULT_THEME.inverse_fg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -78,89 +70,92 @@ pub fn render_status_bar(
         ),
     ];
 
-    let left_paragraph = Paragraph::new(Line::from(left_spans))
-        .style(Style::default().bg(DEFAULT_THEME.current_line_bg))
-        .alignment(Alignment::Left);
+    let bar_style = Style::default().bg(DEFAULT_THEME.current_line_bg);
+    let left = Line::from(left_spans);
+    let hints = key_hints(data.error_state);
+    let badge = state_badge(&data);
 
-    frame.render_widget(left_paragraph, layout[0]);
+    // The hints do not depend on playing or the step, so they do not move
+    let hints_width = (hints.width() as u16).min(area.width / 2);
+    let [left_area, hints_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(hints_width),
+    ])
+    .areas(area);
 
-    // Right side: Keybinds with visual grouping
-    let key_style = Style::default().bg(DEFAULT_THEME.comment).fg(Color::Black);
-    let desc_style = Style::default()
-        .bg(DEFAULT_THEME.current_line_bg)
-        .fg(DEFAULT_THEME.fg);
-    let sep_style = Style::default()
-        .bg(DEFAULT_THEME.current_line_bg)
-        .fg(DEFAULT_THEME.comment);
+    // The message also gives the state, so it wins when space is short
+    let free = (left_area.width as usize).saturating_sub(left.width());
+    let badge = badge.filter(|badge| badge.width() < free);
+    frame.render_widget(Paragraph::new(left).style(bar_style), left_area);
+    if let Some(badge) = badge {
+        let width = badge.width() as u16;
+        let badge_area = Rect {
+            x: left_area.right() - width - 1,
+            width,
+            ..left_area
+        };
+        frame.render_widget(badge, badge_area);
+    }
+    frame.render_widget(Paragraph::new(hints).style(bar_style), hints_area);
+}
 
-    let mut right_spans = vec![
-        Span::styled(" ←/→ ", key_style),
-        Span::styled(" step ", desc_style),
-        Span::styled("│", sep_style),
-        Span::styled(" ", desc_style),
-        Span::styled(" s ", key_style),
-        Span::styled(" step over ", desc_style),
-        Span::styled("│", sep_style),
-        Span::styled(" ", desc_style),
-        Span::styled(" ⎵ ", key_style),
-        Span::styled(" play ", desc_style),
-        Span::styled("│", sep_style),
-        Span::styled(" ", desc_style),
-        Span::styled(" ↵ / ⌫ ", key_style),
-        Span::styled(" end/start ", desc_style),
-        Span::styled("│", sep_style),
-        Span::styled(" ", desc_style),
-        Span::styled("q", key_style),
-        Span::styled(" quit ", desc_style),
-    ];
+/// The keys and what they do. After an error, only the ones that still work, to
+/// leave room for the message.
+fn key_hints(error: Option<&ErrorState>) -> Line<'static> {
+    let key_style = Style::default()
+        .bg(DEFAULT_THEME.fg)
+        .fg(DEFAULT_THEME.inverse_fg)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(DEFAULT_THEME.fg);
+    let sep_style = Style::default().fg(DEFAULT_THEME.comment);
 
-    // Show status indicators based on position and state
-    let is_at_start = data.current_step == 0;
+    let hints: &[(&str, &str)] = match error {
+        None => &[
+            (" ←/→ ", " step "),
+            (" s ", " step over "),
+            (" space ", " play "),
+            (" ↵/⌫ ", " end/start "),
+            (" q ", " quit "),
+        ],
+        Some(ErrorState::RuntimeError(_)) => {
+            &[(" ← ", " back "), (" ⌫ ", " start "), (" q ", " quit ")]
+        }
+        Some(ErrorState::ParseError { .. }) => &[(" q ", " quit ")],
+    };
+
+    let mut spans = Vec::new();
+    for &(key, action) in hints {
+        if !spans.is_empty() {
+            spans.push(Span::styled("│", sep_style));
+        }
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(action, desc_style));
+    }
+    Line::from(spans)
+}
+
+/// Whether the program is playing, waiting for input, or at either end.
+fn state_badge(data: &StatusRenderData) -> Option<Span<'static>> {
     let is_at_end = data
         .total_steps
         .is_some_and(|total| data.current_step + 1 >= total);
 
-    if data.is_scanf_input {
-        right_spans.push(Span::styled("│", sep_style));
-        right_spans.push(Span::styled(
-            " ⌨ INPUT ",
-            Style::default()
-                .bg(DEFAULT_THEME.secondary)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let (text, color) = if data.error_state.is_some() {
+        return None;
+    } else if data.is_scanf_input {
+        (" ⌨ INPUT ", DEFAULT_THEME.secondary)
     } else if data.is_playing {
-        right_spans.push(Span::styled("│", sep_style));
-        right_spans.push(Span::styled(
-            " ▶ PLAYING ",
-            Style::default()
-                .bg(DEFAULT_THEME.secondary)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ));
+        (" ▶ PLAYING ", DEFAULT_THEME.secondary)
     } else if is_at_end {
-        right_spans.push(Span::styled("│", sep_style));
-        right_spans.push(Span::styled(
-            " END ",
-            Style::default()
-                .bg(DEFAULT_THEME.error)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else if is_at_start {
-        right_spans.push(Span::styled("│", sep_style));
-        right_spans.push(Span::styled(
-            " START ",
-            Style::default()
-                .bg(DEFAULT_THEME.success)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let right_paragraph = Paragraph::new(Line::from(right_spans))
-        .style(Style::default().bg(DEFAULT_THEME.current_line_bg))
-        .alignment(Alignment::Right);
-
-    frame.render_widget(right_paragraph, layout[1]);
+        (" END ", DEFAULT_THEME.error)
+    } else if data.current_step == 0 {
+        (" START ", DEFAULT_THEME.success)
+    } else {
+        return None;
+    };
+    let style = Style::default()
+        .bg(color)
+        .fg(DEFAULT_THEME.inverse_fg)
+        .add_modifier(Modifier::BOLD);
+    Some(Span::styled(text, style))
 }

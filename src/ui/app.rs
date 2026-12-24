@@ -3,7 +3,6 @@
 use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
 use crate::parser::ast::SourceLocation;
-use crate::saved_run::SavedRun;
 use crate::snapshot::{TerminalLine, TerminalLineKind};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -14,7 +13,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::io;
-use std::path::PathBuf;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Which pane is currently focused
@@ -88,26 +87,11 @@ impl ErrorState {
         }
     }
 
-    /// Get the memory address if applicable (for memory-related errors)
-    pub fn memory_address(&self) -> Option<u64> {
+    /// The addresses of the memory the error is about, if any
+    pub fn memory(&self) -> Option<Range<u64>> {
         match self {
-            ErrorState::RuntimeError(RuntimeError::UninitializedRead {
-                address,
-                ..
-            }) => *address,
-            ErrorState::RuntimeError(RuntimeError::UseAfterFree {
-                address,
-                ..
-            })
-            | ErrorState::RuntimeError(RuntimeError::DoubleFree {
-                address,
-                ..
-            })
-            | ErrorState::RuntimeError(RuntimeError::InvalidFree {
-                address,
-                ..
-            }) => Some(*address),
-            _ => None,
+            ErrorState::ParseError { .. } => None,
+            ErrorState::RuntimeError(error) => error.memory(),
         }
     }
 
@@ -117,7 +101,7 @@ impl ErrorState {
             ErrorState::ParseError { message, .. } => {
                 format!("Parse Error: {}", message)
             }
-            ErrorState::RuntimeError(err) => format!("Runtime Error: {}", err),
+            ErrorState::RuntimeError(err) => err.message(),
         }
     }
 }
@@ -143,12 +127,6 @@ pub struct App {
     pub terminal_scroll: super::panes::ScrollState,
     /// Input pane scroll state
     pub input_scroll: super::panes::ScrollState,
-
-    /// File name of the program, stored in saved runs
-    pub program_name: String,
-
-    /// Where `w` saves the run
-    pub save_path: Option<PathBuf>,
 
     /// Whether the app should quit
     pub should_quit: bool,
@@ -194,8 +172,6 @@ impl App {
             heap_scroll: Default::default(),
             terminal_scroll: Default::default(),
             input_scroll: Default::default(),
-            program_name: String::new(),
-            save_path: None,
             should_quit: false,
             status_message: String::from("Ready!"),
             error_state: None,
@@ -293,8 +269,7 @@ impl App {
                     if self.is_in_scanf_input_mode() {
                         self.check_and_activate_scanf_mode();
                     } else if let Some(error) = &self.error_state {
-                        self.status_message =
-                            format!("Stopped: {}", error.message());
+                        self.status_message = error.message();
                     }
                 } else if self.last_play_time.elapsed()
                     >= Duration::from_secs(1)
@@ -441,6 +416,8 @@ impl App {
             ])
             .split(columns[1]);
 
+        let error_memory = self.error_state.as_ref().and_then(|e| e.memory());
+
         super::panes::render_stack_pane(
             frame,
             right_rows[0],
@@ -450,10 +427,7 @@ impl App {
                 source_code: &self.source_code,
                 return_value: self.interpreter.return_value(),
                 function_defs: self.interpreter.function_defs(),
-                error_address: self
-                    .error_state
-                    .as_ref()
-                    .and_then(|e| e.memory_address()),
+                error_memory: error_memory.clone(),
                 is_focused: self.focused_pane == FocusedPane::Stack,
                 scroll_state: &mut self.stack_scroll,
             },
@@ -467,10 +441,7 @@ impl App {
                 previous: self.interpreter.previous_heap(),
                 pointer_types: self.interpreter.pointer_types(),
                 struct_defs: self.interpreter.struct_defs(),
-                error_address: self
-                    .error_state
-                    .as_ref()
-                    .and_then(|e| e.memory_address()),
+                error_memory,
                 is_focused: self.focused_pane == FocusedPane::Heap,
                 scroll_state: &mut self.heap_scroll,
             },
@@ -610,7 +581,6 @@ impl App {
             }
             KeyCode::Home => self.scroll(|_, _| 0),
             KeyCode::End => self.scroll(|_, _| usize::MAX),
-            KeyCode::Char('w') | KeyCode::Char('W') => self.save(),
             KeyCode::Char(' ') => {
                 if self.last_space_press.elapsed() >= Duration::from_millis(200)
                 {
@@ -675,34 +645,6 @@ impl App {
         state.offset = target(state.offset, state.page);
     }
 
-    /// Save the program, its input, and the current step to a file.
-    fn save(&mut self) {
-        let (None | Some(ErrorState::RuntimeError(_)), Some(path)) =
-            (&self.error_state, &self.save_path)
-        else {
-            self.status_message = "There is no run to save".to_string();
-            return;
-        };
-        let run = SavedRun {
-            name: self.program_name.clone(),
-            source: self.source_code.clone(),
-            input: self.interpreter.input(),
-            step: self.interpreter.history_position(),
-        };
-        self.status_message = match run.save(path) {
-            Ok(()) => format!("Saved to {}", path.display()),
-            Err(e) => format!("Cannot save to {}: {}", path.display(), e),
-        };
-    }
-
-    /// Go to a step, such as the one in a saved run.
-    pub fn open_at(&mut self, step: usize) {
-        // Collect the input echoes from the whole run first
-        self.interpreter.jump_to_end();
-        self.sync_input_lines();
-        self.interpreter.jump_to(step);
-    }
-
     /// Step forward in execution
     fn step_forward(&mut self) {
         if let Some(error) = &self.error_state {
@@ -733,7 +675,7 @@ impl App {
     }
 
     fn show_runtime_error(&mut self, error: RuntimeError) {
-        self.status_message = format!("Error: {}", error);
+        self.status_message = error.message();
         self.error_state = Some(ErrorState::RuntimeError(error));
     }
 
@@ -760,7 +702,7 @@ impl App {
                 self.terminal_scroll.offset = usize::MAX;
             }
             Err(e) => {
-                self.status_message = e.to_string();
+                self.status_message = e.message();
             }
         }
     }

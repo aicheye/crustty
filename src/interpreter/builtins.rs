@@ -192,7 +192,7 @@ impl Interpreter {
     ) -> Result<usize, RuntimeError> {
         let n = self.int_arg(value, location)?;
         usize::try_from(n).map_err(|_| RuntimeError::InvalidMemoryOperation {
-            message: format!("negative size {}", n),
+            message: format!("Negative size {}", n),
             location,
         })
     }
@@ -203,7 +203,10 @@ impl Interpreter {
         location: SourceLocation,
     ) -> Result<u64, RuntimeError> {
         match value.as_pointer() {
-            Some(0) => Err(RuntimeError::NullDereference { location }),
+            Some(0) => Err(RuntimeError::NullDereference {
+                address: None,
+                location,
+            }),
             Some(addr) => Ok(addr),
             None => Err(RuntimeError::TypeError {
                 expected: "pointer".to_string(),
@@ -248,7 +251,7 @@ impl Interpreter {
             return Ok(text);
         }
         Err(RuntimeError::InvalidString {
-            message: "String too long or missing null terminator".to_string(),
+            message: "too long, or it has no null terminator".to_string(),
             location,
         })
     }
@@ -538,6 +541,7 @@ impl Interpreter {
                 return Err(RuntimeError::BufferOverrun {
                     index: needed - 1,
                     size: room,
+                    memory: Some(start..start + size as u64),
                     location,
                 });
             }

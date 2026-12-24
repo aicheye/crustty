@@ -54,7 +54,7 @@ fn reports_runtime_errors_after_the_output() {
     assert_eq!((run.code, run.stdout.as_str()), (1, "before\n"));
     assert!(run
         .stderr
-        .contains("bug.c: error: Buffer overrun at line 4"));
+        .contains("Buffer overrun: index 2, size 2 at line 4"));
 }
 
 #[test]
@@ -80,20 +80,6 @@ fn reads_standard_input() {
         scanf(\"%d\", &b); printf(\"%d\\n\", a * b); return 0; }";
     let run = run("input.c", source, "6\n7\n");
     assert_eq!((run.code, run.stdout.as_str()), (0, "? 42\n"));
-}
-
-#[test]
-fn opens_a_saved_run() {
-    let source = "int main() { int a; scanf(\"%d\", &a); return a; }";
-    let saved = format!(
-        "crustty-run 1\nname a.c\nstep 0\nsource {}\n{source}\ninput 1\n9\n",
-        source.len()
-    );
-    assert_eq!(run("a.crustty", &saved, "").code, 9);
-
-    let run = run("cut.crustty", &saved[..60], "");
-    assert_eq!(run.code, 1);
-    assert!(run.stderr.contains("Cannot open"), "{}", run.stderr);
 }
 
 #[test]

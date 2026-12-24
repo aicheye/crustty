@@ -1,13 +1,12 @@
 //! CRusTTY: Time-Travel C Interpreter with Memory Visualization
 //!
-//! Binary entry point. Reads a C program or a saved run, executes it to build
-//! the full snapshot history, then either opens the TUI at the first step or,
-//! with `--no-ui`, prints the output and any error.
+//! Binary entry point. Reads a C program, executes it to build the full
+//! snapshot history, then either opens the TUI at the first step or, with
+//! `--no-ui`, prints the output and any error.
 
 use crustty::interpreter::engine::Interpreter;
 use crustty::parser::ast::Program;
 use crustty::parser::parse::{ParseError, Parser};
-use crustty::saved_run::SavedRun;
 use crustty::snapshot::TerminalLineKind;
 use crustty::ui::app::ErrorState;
 use crustty::ui::App;
@@ -15,7 +14,7 @@ use crustty::ui::App;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use crossterm::{
@@ -43,7 +42,6 @@ const SNAPSHOT_LIMIT: usize = 1024 * 1024 * 1024;
 const USAGE: &str = "\
 Usage: crustty <file.c>         Run your own C program
        crustty default          Run the bundled example
-       crustty <file.crustty>   Open a run you saved with 'w'
 
 Options:
       --no-ui      Print the output and any error, without opening the screen
@@ -93,56 +91,43 @@ fn run_app() -> AppResult<ExitCode> {
         return Ok(ExitCode::FAILURE);
     };
 
-    let (run, save_path) = match load(&file) {
+    let (name, source) = match load(&file) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("Error: {}", message);
             return Ok(ExitCode::FAILURE);
         }
     };
-    let program = Parser::new(&run.source).and_then(|mut p| p.parse_program());
+    let program = Parser::new(&source).and_then(|mut p| p.parse_program());
 
     if no_ui {
-        return run_without_ui(&run, program);
+        return run_without_ui(&name, program);
     }
-    run_ui(run, save_path, program)?;
+    run_ui(&name, source, program)?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// Read a C program or a saved run. Also returns where `w` saves to.
-fn load(file: &str) -> Result<(SavedRun, PathBuf), String> {
-    let new_run = |name: String, source: String| SavedRun {
-        name,
-        source,
-        input: String::new(),
-        step: 0,
-    };
+/// Read a C program. Returns its file name and its source.
+fn load(file: &str) -> Result<(String, String), String> {
     if file == "default" {
         let source = include_str!("../examples/default.c").to_string();
-        let path = SavedRun::path_for(Path::new("default.c"));
-        return Ok((new_run("default.c".to_string(), source), path));
+        return Ok(("default.c".to_string(), source));
     }
 
     let path = Path::new(file);
     if !path.exists() {
         return Err(format!("File '{}' not found", file));
     }
-    let text = fs::read_to_string(path)
+    let source = fs::read_to_string(path)
         .map_err(|e| format!("Cannot read '{}': {}", file, e))?;
-    if SavedRun::is_saved_run(&text) {
-        let run = SavedRun::parse(&text)
-            .map_err(|e| format!("Cannot open '{}': {}", file, e))?;
-        return Ok((run, path.to_path_buf()));
-    }
     let name = path.file_name().unwrap_or(path.as_os_str());
-    let name = name.to_string_lossy().into_owned();
-    Ok((new_run(name, text), SavedRun::path_for(path)))
+    Ok((name.to_string_lossy().into_owned(), source))
 }
 
 /// Run the program and print what it prints. The exit code is the program's
 /// own, or 1 after an error.
 fn run_without_ui(
-    run: &SavedRun,
+    name: &str,
     program: Result<Program, ParseError>,
 ) -> AppResult<ExitCode> {
     let program = match program {
@@ -150,10 +135,7 @@ fn run_without_ui(
         Err(error) => {
             eprintln!(
                 "{}:{}:{}: error: {}",
-                run.name,
-                error.location.line,
-                error.location.column,
-                error.message
+                name, error.location.line, error.location.column, error.message
             );
             return Ok(ExitCode::FAILURE);
         }
@@ -165,17 +147,15 @@ fn run_without_ui(
     if interpreter.is_paused_at_scanf() {
         // Show the prompt before waiting for input
         printed = print_output(&interpreter, printed)?;
-        let mut input = run.input.clone();
-        if input.is_empty() {
-            io::stdin().read_to_string(&mut input)?;
-        }
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input)?;
         interpreter.close_input();
         result = interpreter.rerun_with_input(input);
     }
     print_output(&interpreter, printed)?;
 
     if let Err(error) = result {
-        eprintln!("{}: error: {}", run.name, error);
+        eprintln!("{}: error: {}", name, error);
         return Ok(ExitCode::FAILURE);
     }
     let unfreed = interpreter.unfreed_blocks();
@@ -183,7 +163,7 @@ fn run_without_ui(
         let bytes: usize = unfreed.iter().map(|(_, size)| size).sum();
         eprintln!(
             "{}: note: {} bytes in {} heap block{} never freed",
-            run.name,
+            name,
             bytes,
             unfreed.len(),
             if unfreed.len() == 1 { " was" } else { "s were" }
@@ -208,8 +188,8 @@ fn print_output(interpreter: &Interpreter, skip: usize) -> io::Result<usize> {
 }
 
 fn run_ui(
-    run: SavedRun,
-    save_path: PathBuf,
+    name: &str,
+    source: String,
     program: Result<Program, ParseError>,
 ) -> AppResult<()> {
     let (program, parse_error) = match program {
@@ -225,14 +205,11 @@ fn run_ui(
 
     // Run to the end to build the history. A runtime error is kept in the
     // interpreter and shown when the user steps to it.
-    eprintln!("Running {}...", run.name);
+    eprintln!("Running {}...", name);
     let mut interpreter = Interpreter::new(program, SNAPSHOT_LIMIT);
     if parse_error.is_none() {
-        let _ = if run.input.is_empty() {
-            interpreter.run()
-        } else {
-            interpreter.rerun_with_input(run.input.clone())
-        };
+        let _ = interpreter.run();
+        let _ = interpreter.rewind_to_start();
     }
 
     // On a panic, restore the terminal before printing the message
@@ -251,12 +228,9 @@ fn run_ui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = match parse_error {
-        Some(error) => App::new_with_error(interpreter, run.source, error),
-        None => App::new(interpreter, run.source),
+        Some(error) => App::new_with_error(interpreter, source, error),
+        None => App::new(interpreter, source),
     };
-    app.program_name = run.name;
-    app.save_path = Some(save_path);
-    app.open_at(run.step);
     let res = app.run(&mut terminal);
 
     // Restore terminal

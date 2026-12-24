@@ -13,11 +13,12 @@ use ratatui::style::Color;
 /// `Theme` value to apply a different color scheme globally.
 pub struct Theme {
     pub fg: Color,
-    pub primary: Color,   // Blue
-    pub secondary: Color, // Orange
-    pub comment: Color,   // Grey
-    pub success: Color,   // Green
-    pub error: Color,     // Red
+    pub inverse_fg: Color, // Text on a coloured background
+    pub primary: Color,    // Blue
+    pub secondary: Color,  // Orange
+    pub comment: Color,    // Grey
+    pub success: Color,    // Green
+    pub error: Color,      // Red
     pub keyword: Color,
     pub string: Color,
     pub number: Color,
@@ -33,6 +34,7 @@ pub struct Theme {
 /// The default Catppuccin Mocha-inspired color palette used by CRusTTY.
 pub const DEFAULT_THEME: Theme = Theme {
     fg: Color::Rgb(205, 214, 244),
+    inverse_fg: Color::Rgb(17, 17, 27),
     primary: Color::Rgb(137, 180, 250), // Blue
     secondary: Color::Rgb(250, 179, 135), // Orange
     comment: Color::Rgb(108, 112, 134),

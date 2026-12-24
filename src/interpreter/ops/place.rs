@@ -150,14 +150,22 @@ impl Interpreter {
         let elem_size = sizeof_type(&ty, &self.struct_defs) as i64;
         let target = base as i64 + index * elem_size;
 
+        let mut memory = None;
         let (first, len) = match array_type.array_dims.first() {
-            Some(Some(len)) => (index, *len as i64),
+            Some(Some(len)) => {
+                let size = *len as u64 * elem_size as u64;
+                memory = Some(base..base + size);
+                (index, *len as i64)
+            }
             // For a plain pointer, use the bounds of the object it points into
             _ => match self.object_bounds(base) {
-                Some((start, size)) if elem_size > 0 => (
-                    (target - start as i64).div_euclid(elem_size),
-                    size as i64 / elem_size,
-                ),
+                Some((start, size)) if elem_size > 0 => {
+                    memory = Some(start..start + size as u64);
+                    (
+                        (target - start as i64).div_euclid(elem_size),
+                        size as i64 / elem_size,
+                    )
+                }
                 _ => (0, 1),
             },
         };
@@ -165,6 +173,7 @@ impl Interpreter {
             return Err(RuntimeError::BufferOverrun {
                 index: first as usize,
                 size: len as usize,
+                memory,
                 location,
             });
         }
@@ -249,9 +258,17 @@ impl Interpreter {
         };
         self.ensure_type_complete(&pointee, location)?;
 
-        match self.evaluate_expr(expr)? {
+        // For a stored pointer, an error can say where it is
+        let (value, address) = if is_lvalue(expr) {
+            let place = self.resolve_place(expr)?;
+            let value = self.read_place(&place, expr, *expr.location())?;
+            (value, Some(place.addr))
+        } else {
+            (self.evaluate_expr(expr)?, None)
+        };
+        match value {
             Value::Null | Value::Pointer(0) => {
-                Err(RuntimeError::NullDereference { location })
+                Err(RuntimeError::NullDereference { address, location })
             }
             Value::Pointer(addr) => Ok((addr, pointee)),
             other => Err(RuntimeError::TypeError {
@@ -374,7 +391,7 @@ impl Interpreter {
             return self
                 .heap
                 .read_range(addr, size)
-                .map_err(|e| Self::map_heap_error(e, location));
+                .map_err(|e| Self::map_heap_error(e, addr, location));
         }
 
         let (base, var) = self.stack_var(addr, location)?;
@@ -408,7 +425,7 @@ impl Interpreter {
             return self
                 .heap
                 .write_range(addr, new)
-                .map_err(|e| Self::map_heap_error(e, location));
+                .map_err(|e| Self::map_heap_error(e, addr, location));
         }
 
         let defs = Arc::clone(&self.struct_defs);
@@ -471,7 +488,7 @@ impl Interpreter {
 
     fn bad_stack_access(addr: u64, location: SourceLocation) -> RuntimeError {
         RuntimeError::InvalidPointer {
-            message: "no live variable at this address (out of bounds, or the variable went out of scope)".to_string(),
+            message: "out of bounds, or the variable is gone".to_string(),
             address: Some(addr),
             location,
         }

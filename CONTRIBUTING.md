@@ -83,7 +83,6 @@ source → lexer → parser → interpreter → snapshots → screen
 | stepping and history | `src/interpreter/engine.rs`, `src/snapshot/mod.rs` |
 | keys | `src/ui/app.rs` |
 | a pane, or the colours | `src/ui/panes/`, `src/ui/theme.rs` |
-| saved runs | `src/saved_run.rs` |
 | command-line options | `src/main.rs` |
 
 ## Add to C
