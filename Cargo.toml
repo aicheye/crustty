@@ -10,7 +10,7 @@ repository = "https://github.com/aicheye/crustty"
 readme = "README.md"
 keywords = ["c", "interpreter", "debugger", "tui", "education"]
 categories = ["command-line-utilities", "development-tools::debugging"]
-exclude = [".claude/", ".github/", ".markdownlint.yaml", ".pre-commit-config.yaml", "CLAUDE.md", "crustty.png"]
+exclude = [".claude/", ".github/", ".markdownlint.yaml", ".pre-commit-config.yaml", "CLAUDE.md", "docs/", "scripts/"]
 
 [dependencies]
 ratatui = "0.28"

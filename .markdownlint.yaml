@@ -10,3 +10,7 @@ MD033: false
 # MD041: First line in file should be a top-level heading
 # Set to false to allow front matter or other content before heading
 MD041: false
+
+# MD024: Each version in the changelog has its own "Added" and "Fixed"
+MD024:
+  siblings_only: true

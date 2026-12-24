@@ -1,0 +1,93 @@
+# A tag v<version> builds the binaries and makes a draft release with them.
+# Nothing is public until the draft is published by hand. A change to this file
+# builds the binaries too, to test it, and makes no release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+    # GitHub does not look at the paths for a tag
+    branches: ["**"]
+    paths: [.github/workflows/release.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      BINARY: target/${{ matrix.target }}/release/crustty${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: It runs
+        run: |
+          "$BINARY" --version
+          "$BINARY" --no-ui default
+          # what macOS needs to run it at all; it is not notarized
+          if [ "$RUNNER_OS" = macOS ]; then codesign --verify --verbose "$BINARY" || codesign --sign - "$BINARY"; fi
+      - name: Pack
+        env:
+          PYTHONUTF8: 1
+        run: |
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          name="crustty-$version-${{ matrix.target }}"
+          mkdir "$name"
+          cp "$BINARY" README.md CHANGELOG.md LICENSE.md "$name/"
+          python scripts/third-party.py ${{ matrix.target }} > "$name/THIRD-PARTY-LICENSES.txt"
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="$name.zip"
+            7z a "$archive" "$name"
+          else
+            archive="$name.tar.gz"
+            tar czf "$archive" "$name"
+          fi
+          python -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + "  " + sys.argv[1])' "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            crustty-*.tar.gz*
+            crustty-*.zip*
+          if-no-files-found: error
+  release:
+    name: Draft release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      # v1.2.0-alpha.1 is a pre-release
+      - run: |
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          # the notes are this version's section of the changelog
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=($2==v);next} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md says nothing about $GITHUB_REF_NAME"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" crustty-* --draft --verify-tag $pre --title "$GITHUB_REF_NAME" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
