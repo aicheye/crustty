@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 3.0.0
 
 ### Added
 
-- All of the C in CS 137 and CS 136:
+- The C taught in CS 137 and CS 136:
   - Types: `short`, `long`, `long long`, `unsigned`, `float`, `double`, `bool`,
     `size_t`, and function pointers
   - Arrays with a size known only at run time, and at the end of a struct
