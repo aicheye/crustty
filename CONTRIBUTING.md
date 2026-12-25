@@ -136,7 +136,8 @@ source → lexer → parser → interpreter → snapshots → screen
    [draft release](https://github.com/aicheye/crustty/releases), with the
    changelog as its text. Read it, then publish it.
 
-Publishing the draft also publishes the crate to crates.io.
+Publishing the draft also publishes the crate to crates.io. The README there
+leaves out the Develop section.
 
 | Good to know | |
 |---|---|
