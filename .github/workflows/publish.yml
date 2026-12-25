@@ -18,6 +18,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-      - run: cargo publish --locked
+      # crates.io shows the README without the section for people who work on it
+      - run: |
+          sed -i '/^## Develop$/,/^## /{/^## Develop$/d;/^## /!d}' README.md
+          if grep -q '^## Develop' README.md || ! grep -q '^## License$' README.md; then exit 1; fi
+      # --allow-dirty: for the README changed above
+      - run: cargo publish --locked --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
