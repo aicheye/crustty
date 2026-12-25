@@ -37,7 +37,7 @@ For an idea of what to work on, see the
 
 ## Pull requests
 
-1. Branch from `master`, with one change per commit.
+1. Branch from `main`, with one change per commit.
 
 2. Add a [test](#tests).
 
@@ -125,7 +125,7 @@ source → lexer → parser → interpreter → snapshots → screen
 
 2. In `CHANGELOG.md`, change `Unreleased` to the version, such as `1.2.0`.
 
-3. Commit and push to `master`, then push a signed tag that matches:
+3. Commit and push to `main`, then push a signed tag that matches:
 
    ```sh
    git tag -s v1.2.0 -m v1.2.0

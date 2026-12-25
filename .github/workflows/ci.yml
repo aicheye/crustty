@@ -1,8 +1,8 @@
 name: CI
 on:
-  # a pull request runs these itself, so a push only counts on master
+  # a pull request runs these itself, so a push only counts on main
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
 permissions:
   contents: read
