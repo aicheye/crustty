@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1
+
+### Changed
+
+- The README on crates.io leaves out the section about developing CRusTTY
+
 ## 2.0.0
 
 ### Removed
