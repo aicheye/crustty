@@ -8,10 +8,13 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 /// Distinguishes program output (printf) from user input echoed by scanf
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TerminalLineKind {
     /// Output produced by printf / similar
+    #[default]
     Output,
+    /// Output to `stderr`
+    Error,
     /// User input echoed by scanf
     Input,
 }
@@ -27,10 +30,15 @@ impl MockTerminal {
         MockTerminal { lines: Vec::new() }
     }
 
-    /// Append printf output
-    pub fn print(&mut self, text: String, location: SourceLocation) {
+    /// Append program output, to `stdout` or `stderr`
+    pub fn print(
+        &mut self,
+        text: String,
+        kind: TerminalLineKind,
+        location: SourceLocation,
+    ) {
         if !text.is_empty() {
-            self.push(text, location, TerminalLineKind::Output);
+            self.push(text, location, kind);
         }
     }
 

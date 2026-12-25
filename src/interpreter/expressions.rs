@@ -32,6 +32,8 @@ impl Interpreter {
         match expr {
             AstNode::IntLiteral(n, _) => Ok(Value::Int(*n)),
 
+            AstNode::NumberLiteral(value, ..) => Ok(value.clone()),
+
             AstNode::CharLiteral(c, _) => Ok(Value::Char(*c)),
 
             AstNode::StringLiteral(s, loc) => {
@@ -46,8 +48,20 @@ impl Interpreter {
                 self.read_lvalue(expr, location)
             }
 
-            AstNode::MemberAccess { .. } if is_lvalue(expr) => {
+            AstNode::MemberAccess { .. } | AstNode::CompoundLiteral { .. }
+                if is_lvalue(expr) =>
+            {
                 self.read_lvalue(expr, location)
+            }
+
+            AstNode::CompoundLiteral {
+                target_type,
+                init,
+                location,
+            } => {
+                let (value, _) =
+                    self.evaluate_initializer(init, target_type, *location)?;
+                Ok(value)
             }
 
             // Member of a temporary struct, e.g. `make_point().x`
@@ -68,7 +82,7 @@ impl Interpreter {
                         }),
                     other => Err(RuntimeError::TypeError {
                         expected: "struct".to_string(),
-                        got: format!("{:?}", other),
+                        got: Self::value_type_name(&other),
                         location: *location,
                     }),
                 }
@@ -130,10 +144,15 @@ impl Interpreter {
                 let cond_val = self.evaluate_expr(condition)?;
                 let cond_int = Self::value_to_bool(&cond_val, *location)?;
 
-                if cond_int {
-                    self.evaluate_expr(true_expr)
+                let value = if cond_int {
+                    self.evaluate_expr(true_expr)?
                 } else {
-                    self.evaluate_expr(false_expr)
+                    self.evaluate_expr(false_expr)?
+                };
+                // `c ? 1 : 2.5` is a double either way
+                match self.infer_expr_type(expr)?.number() {
+                    Some(ty) => Self::convert_number(&value, ty, *location),
+                    None => Ok(value),
                 }
             }
 
@@ -142,6 +161,19 @@ impl Interpreter {
                 args,
                 location,
             } => self.execute_function_call(name, args, *location),
+
+            AstNode::IndirectCall {
+                function,
+                args,
+                location,
+            } => self.execute_indirect_call(function, args, *location),
+
+            AstNode::SourceCall {
+                name,
+                args,
+                text,
+                location,
+            } => self.execute_source_call(name, args, text, *location),
 
             AstNode::Cast {
                 target_type,
@@ -168,14 +200,14 @@ impl Interpreter {
             } => {
                 self.ensure_type_complete(target_type, *location)?;
                 let size = sizeof_type(target_type, &self.struct_defs);
-                Ok(Value::Int(size as i32))
+                Ok(Value::ULong(size as u64))
             }
 
             AstNode::SizeofExpr { expr, location } => {
                 let expr_type = self.infer_expr_type(expr)?;
                 self.ensure_type_complete(&expr_type, *location)?;
                 let size = sizeof_type(&expr_type, &self.struct_defs);
-                Ok(Value::Int(size as i32))
+                Ok(Value::ULong(size as u64))
             }
 
             AstNode::CompoundAssignment {
@@ -194,19 +226,19 @@ impl Interpreter {
 
     /// Address of a string literal. Equal literals share one heap block, so a
     /// literal inside a loop is allocated once.
-    fn string_literal_address(
+    pub(crate) fn string_literal_address(
         &mut self,
-        text: &str,
+        text: &[u8],
         location: SourceLocation,
     ) -> Result<u64, RuntimeError> {
         if let Some(&addr) = self.string_literals.get(text) {
             return Ok(addr);
         }
 
-        let bytes: Vec<_> = text.bytes().chain([0]).map(Some).collect();
+        let bytes: Vec<_> = text.iter().copied().chain([0]).map(Some).collect();
         let addr = self.allocate_heap(bytes.len())?;
         self.write_bytes(addr, &bytes, location)?;
-        self.string_literals.insert(text.to_string(), addr);
+        self.string_literals.insert(text.to_vec(), addr);
         self.literal_addresses.insert(addr);
 
         let char_pointer = Type::new(BaseType::Char).with_pointer();

@@ -91,6 +91,40 @@ impl MacroTable {
         self.macros.remove(split_name(name.trim_start()).0);
     }
 
+    pub fn is_defined(&self, name: &str) -> bool {
+        self.macros.contains_key(split_name(name.trim_start()).0)
+    }
+
+    /// Replace `defined X` and `defined(X)` with 1 or 0.
+    pub fn replace_defined(&self, tokens: &mut Vec<Token>) {
+        let mut i = 0;
+        while i < tokens.len() {
+            let is_defined = |token: &Token| match token {
+                Token::Ident(name, _) => {
+                    Some(self.macros.contains_key(name.as_str()))
+                }
+                _ => None,
+            };
+            let (length, value) = match &tokens[i..] {
+                [Token::Ident(word, _), Token::LParen(_), name, Token::RParen(_), ..]
+                    if word == "defined" =>
+                {
+                    (4, is_defined(name))
+                }
+                [Token::Ident(word, _), name, ..] if word == "defined" => {
+                    (2, is_defined(name))
+                }
+                _ => (1, None),
+            };
+            if let Some(value) = value {
+                let location = tokens[i].location();
+                let value = Token::IntLiteral(i32::from(value), location);
+                tokens.splice(i..i + length, [value]);
+            }
+            i += 1;
+        }
+    }
+
     /// Replace every macro in `tokens`.
     pub fn expand(&self, tokens: Vec<Token>) -> Result<Vec<Token>, LexError> {
         if self.macros.is_empty() {

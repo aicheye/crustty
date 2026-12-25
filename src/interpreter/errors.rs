@@ -6,10 +6,10 @@
 //! # Fatal vs signal variants
 //!
 //! Most variants are fatal — they halt execution and surface a diagnostic to the user.
-//! One variant, [`RuntimeError::ScanfNeedsInput`], is an **internal control-flow signal**
-//! used to propagate a "pause-and-wait-for-input" condition up the call stack. It is caught
-//! exclusively in [`crate::interpreter::engine::Interpreter::run`] and is never stored as a
-//! persistent error or displayed to the user. Use [`RuntimeError::is_execution_signal`] to
+//! [`RuntimeError::ScanfNeedsInput`] and [`RuntimeError::Exit`] are **internal control-flow
+//! signals** that propagate a wait for input, or the end of the program, up the call stack.
+//! They are caught in [`crate::interpreter::engine::Interpreter::run`] and are never stored
+//! as a persistent error or displayed to the user. Use [`RuntimeError::is_execution_signal`] to
 //! distinguish signals from fatal errors.
 
 use crate::parser::ast::SourceLocation;
@@ -171,7 +171,13 @@ pub enum RuntimeError {
     },
 
     /// Invalid malloc size
-    InvalidMallocSize { size: i32, location: SourceLocation },
+    InvalidMallocSize { size: i64, location: SourceLocation },
+
+    /// The condition of an `assert` is false
+    AssertionFailed {
+        expression: String,
+        location: SourceLocation,
+    },
 
     /// History/snapshot operation failed
     HistoryOperationFailed {
@@ -189,16 +195,23 @@ pub enum RuntimeError {
     /// Use [`RuntimeError::is_execution_signal`] to test for this at catch sites.
     #[doc(hidden)]
     ScanfNeedsInput { location: SourceLocation },
+
+    /// Internal execution signal: `exit` ends the program from any depth.
+    #[doc(hidden)]
+    Exit { code: i32, location: SourceLocation },
 }
 
 impl RuntimeError {
     /// Returns `true` if this is an internal execution signal rather than a fatal error.
     ///
-    /// Currently the only signal is [`RuntimeError::ScanfNeedsInput`]. Code that
-    /// dispatches on `RuntimeError` should handle signals before handling fatal errors.
+    /// Code that dispatches on `RuntimeError` should handle signals before handling
+    /// fatal errors.
     #[inline]
     pub fn is_execution_signal(&self) -> bool {
-        matches!(self, RuntimeError::ScanfNeedsInput { .. })
+        matches!(
+            self,
+            RuntimeError::ScanfNeedsInput { .. } | RuntimeError::Exit { .. }
+        )
     }
 
     /// Returns the source location associated with this error, if any.
@@ -242,6 +255,8 @@ impl RuntimeError {
                 Some(location)
             }
             RuntimeError::ScanfNeedsInput { location } => Some(location),
+            RuntimeError::Exit { location, .. } => Some(location),
+            RuntimeError::AssertionFailed { location, .. } => Some(location),
             RuntimeError::StackOverflow { location, .. } => Some(location),
             RuntimeError::OutOfMemory { .. } => None,
             RuntimeError::SnapshotLimitExceeded { .. } => None,
@@ -368,6 +383,10 @@ impl RuntimeError {
             }
             RuntimeError::ScanfNeedsInput { .. } => {
                 "scanf needs input".to_string()
+            }
+            RuntimeError::Exit { code, .. } => format!("exit({})", code),
+            RuntimeError::AssertionFailed { expression, .. } => {
+                format!("Assertion failed: {}", expression)
             }
             RuntimeError::StackOverflow { limit, .. } => format!(
                 "Stack overflow: over {} calls deep (endless recursion?)",

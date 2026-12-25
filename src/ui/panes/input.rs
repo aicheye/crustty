@@ -1,6 +1,7 @@
 //! Input pane rendering for displaying original stdin input
 
 use super::utils::ScrollState;
+use crate::parser::ast::{find_line, SourceFile};
 use crate::snapshot::{TerminalLine, TerminalLineKind};
 use ratatui::{
     layout::Rect,
@@ -18,6 +19,8 @@ pub struct InputRenderData<'a> {
     pub active_count: usize,
     pub is_focused: bool,
     pub source_code: &'a str,
+    /// The files in `source_code`, if it was read from files
+    pub files: &'a [SourceFile],
     pub scroll_state: &'a mut ScrollState,
 }
 
@@ -55,7 +58,11 @@ pub fn render_input_pane(frame: &mut Frame, area: Rect, data: InputRenderData) {
             .push(Line::from(vec![Span::styled("(no input)", style)]));
     } else {
         let arrow = "\u{2190}"; // Unicode left arrow
-        let max_lineno = input_lines.iter().map(|(n, _)| *n).max().unwrap_or(1);
+        let max_lineno = input_lines
+            .iter()
+            .map(|(line, _)| find_line(data.files, *line).1)
+            .max()
+            .unwrap_or(1);
         let lineno_width = max_lineno.to_string().len().max(2);
         let max_input_width = input_lines
             .iter()
@@ -81,7 +88,9 @@ pub fn render_input_pane(frame: &mut Frame, area: Rect, data: InputRenderData) {
             spans.push(Span::raw(" "));
 
             // Line number, right-aligned, grey
-            let lineno = format!("{:>width$}", line_num, width = lineno_width);
+            let (_, line_in_file) = find_line(data.files, *line_num);
+            let lineno =
+                format!("{:>width$}", line_in_file, width = lineno_width);
             spans.push(Span::styled(
                 lineno,
                 if is_active {

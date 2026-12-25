@@ -6,7 +6,6 @@
 
 use crate::interpreter::engine::{ControlFlow, Interpreter};
 use crate::interpreter::errors::RuntimeError;
-use crate::memory::value::Value;
 use crate::parser::ast::{AstNode, BaseType, CaseNode, SourceLocation, Type};
 
 impl Interpreter {
@@ -122,7 +121,9 @@ impl Interpreter {
             match case {
                 CaseNode::Case { value, .. } => {
                     let case_val = self.evaluate_expr(value)?;
-                    if self.values_equal(&switch_val, &case_val) {
+                    let case_val = case_val.as_integer();
+                    if case_val.is_some() && switch_val.as_integer() == case_val
+                    {
                         return Ok(Some(i));
                     }
                 }
@@ -130,13 +131,5 @@ impl Interpreter {
             }
         }
         Ok(default_index)
-    }
-
-    /// Returns `true` if a `case` value matches the switch value.
-    fn values_equal(&self, a: &Value, b: &Value) -> bool {
-        match (self.coerce_to_int(a), self.coerce_to_int(b)) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        }
     }
 }

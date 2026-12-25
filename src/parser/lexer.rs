@@ -1,12 +1,43 @@
 //! Lexer (tokenizer) for C source code
 //!
 //! Converts raw source text into a flat [`Token`] stream consumed by the parser.
-//! `#define` and `#undef` are applied (see `macros.rs`). `#include` and all
-//! other preprocessor directives are skipped.
+//! `#define` and `#undef` are applied (see `macros.rs`), and so are `#if` and
+//! its relatives. `#include "file.h"` reads the file if the program was loaded
+//! from disk. `#include <file.h>` is skipped, because the library is built in.
 
-use super::ast::SourceLocation;
+use super::ast::{BaseType, SourceLocation};
+use super::declarations::evaluate_condition;
 use super::macros::MacroTable;
+use super::project::FileSet;
+use crate::memory::value::Value;
+use rustc_hash::FxHashSet;
+use std::cell::RefCell;
 use std::fmt;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+/// Files that may include each other before it counts as endless.
+const MAX_INCLUDE_DEPTH: usize = 100;
+
+/// A keyword that is part of a number type, such as `unsigned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeWord {
+    Short,
+    Long,
+    Signed,
+    Unsigned,
+    Float,
+    Double,
+}
+
+/// A keyword that says how a name is stored or used, not what type it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Specifier {
+    Static,
+    Extern,
+    /// `inline`, `register`, `volatile`, or `restrict`, which change nothing
+    Hint,
+}
 
 /// All token variants produced by the lexer.
 ///
@@ -16,8 +47,10 @@ use std::fmt;
 pub enum Token {
     // Literals
     IntLiteral(i32, SourceLocation),
+    /// A number that is not an `int`
+    NumberLiteral(Value, BaseType, SourceLocation),
     CharLiteral(i8, SourceLocation),
-    StringLiteral(String, SourceLocation),
+    StringLiteral(Vec<u8>, SourceLocation),
 
     // Identifiers
     Ident(String, SourceLocation),
@@ -26,6 +59,8 @@ pub enum Token {
     Int(SourceLocation),
     Char(SourceLocation),
     Void(SourceLocation),
+    TypeWord(TypeWord, SourceLocation),
+    Specifier(Specifier, SourceLocation),
     Struct(SourceLocation),
     Const(SourceLocation),
     Enum(SourceLocation),
@@ -108,6 +143,7 @@ pub enum Token {
     RBracket(SourceLocation),  // ]
     Semicolon(SourceLocation), // ;
     Comma(SourceLocation),     // ,
+    Ellipsis(SourceLocation),  // ...
 
     // End of file
     Eof(SourceLocation),
@@ -118,6 +154,10 @@ impl Token {
     pub fn location(&self) -> SourceLocation {
         match self {
             Token::IntLiteral(_, loc)
+            | Token::NumberLiteral(_, _, loc)
+            | Token::TypeWord(_, loc)
+            | Token::Specifier(_, loc)
+            | Token::Ellipsis(loc)
             | Token::CharLiteral(_, loc)
             | Token::StringLiteral(_, loc)
             | Token::Ident(_, loc)
@@ -204,7 +244,25 @@ impl fmt::Display for Token {
                     write!(f, "char literal '\\x{:02x}'", byte)
                 }
             }
-            Token::StringLiteral(s, _) => write!(f, "string literal \"{}\"", s),
+            Token::NumberLiteral(value, ..) => {
+                match (value.as_integer(), value.as_double()) {
+                    (Some(n), _) => write!(f, "number {}", n),
+                    (_, x) => write!(f, "number {:?}", x.unwrap_or(0.0)),
+                }
+            }
+            Token::TypeWord(word, _) => {
+                write!(f, "'{}'", format!("{word:?}").to_lowercase())
+            }
+            Token::Specifier(Specifier::Hint, _) => {
+                write!(f, "a storage keyword")
+            }
+            Token::Specifier(word, _) => {
+                write!(f, "'{}'", format!("{word:?}").to_lowercase())
+            }
+            Token::Ellipsis(_) => write!(f, "'...'"),
+            Token::StringLiteral(s, _) => {
+                write!(f, "string literal \"{}\"", String::from_utf8_lossy(s))
+            }
             Token::Ident(s, _) => write!(f, "identifier '{}'", s),
             Token::Int(_) => write!(f, "'int'"),
             Token::Char(_) => write!(f, "'char'"),
@@ -277,6 +335,39 @@ impl fmt::Display for Token {
     }
 }
 
+/// The tokens as C code, with a space where the source has a gap.
+pub(crate) fn source_text(tokens: &[Token]) -> String {
+    let mut text = String::new();
+    let mut end = None;
+    for token in tokens {
+        let start = token.location();
+        if end.is_some_and(|end: SourceLocation| {
+            end.line != start.line || end.column < start.column
+        }) {
+            text.push(' ');
+        }
+        let word = match token {
+            Token::IntLiteral(n, _) => n.to_string(),
+            Token::NumberLiteral(value, ..) => {
+                match (value.as_integer(), value.as_double()) {
+                    (Some(n), _) => n.to_string(),
+                    (_, x) => format!("{:?}", x.unwrap_or(0.0)),
+                }
+            }
+            Token::CharLiteral(c, _) => {
+                format!("'{}'", (*c as u8).escape_ascii())
+            }
+            Token::StringLiteral(s, _) => format!("\"{}\"", s.escape_ascii()),
+            Token::Ident(name, _) => name.clone(),
+            other => other.to_string().trim_matches('\'').to_string(),
+        };
+        text.push_str(&word);
+        let column = start.column + word.chars().count();
+        end = Some(SourceLocation::new(start.line, column));
+    }
+    text
+}
+
 /// Lexer error type
 #[derive(Debug)]
 pub struct LexError {
@@ -303,6 +394,25 @@ pub struct Lexer {
     line: usize,
     column: usize,
     macros: MacroTable,
+    /// Files being read, outermost first, with the one before each `#include`
+    includes: Vec<IncludeState>,
+    /// The files of the program, if it was loaded from disk
+    files: Option<Rc<RefCell<FileSet>>>,
+    /// Path of the file being read
+    path: PathBuf,
+    /// Files with `#pragma once`
+    once: FxHashSet<PathBuf>,
+    /// For each open `#if`, whether one of its branches was used
+    conditions: Vec<bool>,
+}
+
+/// Where to go on after an included file ends.
+struct IncludeState {
+    input: Vec<char>,
+    position: usize,
+    line: usize,
+    column: usize,
+    path: PathBuf,
 }
 
 impl Lexer {
@@ -314,7 +424,23 @@ impl Lexer {
             line: 1,
             column: 1,
             macros: MacroTable::default(),
+            includes: Vec::new(),
+            files: None,
+            path: PathBuf::new(),
+            once: FxHashSet::default(),
+            conditions: Vec::new(),
         }
+    }
+
+    /// Create a lexer for the file at `index` in `files`, which can include
+    /// other files.
+    pub(crate) fn for_file(files: Rc<RefCell<FileSet>>, index: usize) -> Self {
+        let (text, line, path) = files.borrow().file(index);
+        let mut lexer = Lexer::new(&text);
+        lexer.line = line;
+        lexer.path = path;
+        lexer.files = Some(files);
+        lexer
     }
 
     /// Tokenize the entire input
@@ -327,8 +453,24 @@ impl Lexer {
             self.skip_whitespace_and_comments()?;
 
             if self.is_at_end() {
+                if let Some(outer) = self.includes.pop() {
+                    self.input = outer.input;
+                    self.position = outer.position;
+                    self.line = outer.line;
+                    self.column = outer.column;
+                    self.path = outer.path;
+                    continue;
+                }
+                let end = self.end_location();
+                if !self.conditions.is_empty() {
+                    return Err(LexError {
+                        message: "Expected #endif before the end of the file"
+                            .to_string(),
+                        location: end,
+                    });
+                }
                 tokens.extend(self.macros.expand(pending)?);
-                tokens.push(Token::Eof(self.current_location()));
+                tokens.push(Token::Eof(end));
                 return Ok(tokens);
             }
 
@@ -341,6 +483,17 @@ impl Lexer {
 
             pending.push(self.next_token()?);
         }
+    }
+
+    /// The end of the file, on its last line if there are other files. The line
+    /// after it would be the first line of the next file.
+    fn end_location(&self) -> SourceLocation {
+        let is_past_end = self.files.is_some()
+            && self.column == 1
+            && self.position > 0
+            && self.line > 1;
+        let line = self.line - usize::from(is_past_end);
+        SourceLocation::new(line, self.column)
     }
 
     /// Tokenize `text` as if it appeared at `location`, without expanding macros.
@@ -378,6 +531,9 @@ impl Lexer {
 
             // Numeric literals
             '0'..='9' => self.number_literal(ch),
+            '.' if self.peek().is_some_and(|c| c.is_ascii_digit()) => {
+                self.number_literal(ch)
+            }
 
             // Identifiers and keywords
             'a'..='z' | 'A'..='Z' | '_' => self.identifier_or_keyword(ch),
@@ -511,6 +667,13 @@ impl Lexer {
                 }
             }
             '~' => Ok(Token::Tilde(loc)),
+            '.' if self.peek() == Some('.')
+                && self.peek_ahead(1) == Some('.') =>
+            {
+                self.advance();
+                self.advance();
+                Ok(Token::Ellipsis(loc))
+            }
             '.' => Ok(Token::Dot(loc)),
             '?' => Ok(Token::Question(loc)),
             ':' => Ok(Token::Colon(loc)),
@@ -533,7 +696,7 @@ impl Lexer {
     /// Parse string literal
     fn string_literal(&mut self) -> Result<Token, LexError> {
         let loc = SourceLocation::new(self.line, self.column - 1);
-        let mut string = String::new();
+        let mut string = Vec::new();
 
         while let Some(ch) = self.peek() {
             if ch == '"' {
@@ -549,10 +712,10 @@ impl Lexer {
                     location: self.current_location(),
                 })?;
 
-                let unescaped = self.escape_sequence(escaped)? as char;
-                string.push(unescaped);
+                string.push(self.escape_sequence(escaped)?);
             } else {
-                string.push(ch);
+                let mut buffer = [0; 4];
+                string.extend(ch.encode_utf8(&mut buffer).bytes());
                 self.advance();
             }
         }
@@ -640,43 +803,37 @@ impl Lexer {
         })
     }
 
-    /// Parse numeric literal: decimal, octal (`010`), or hex (`0xFF`), with
-    /// optional `u`/`l` suffixes. Hex and octal values wrap to 32 bits.
-    fn number_literal(&mut self, first_digit: char) -> Result<Token, LexError> {
+    /// Parse a number: decimal, octal (`010`), hex (`0xFF`), or floating-point
+    /// (`1.5`, `2e-3`), with an optional suffix. The type is the first one that
+    /// holds the value, as in C.
+    fn number_literal(&mut self, first: char) -> Result<Token, LexError> {
         let loc = SourceLocation::new(self.line, self.column - 1);
-        let mut text = String::from(first_digit);
-
+        let mut text = String::from(first);
         while let Some(ch) = self.peek() {
-            if !ch.is_ascii_alphanumeric() && ch != '_' {
+            let is_hex = text.starts_with("0x") || text.starts_with("0X");
+            let is_exponent_sign = matches!(ch, '+' | '-')
+                && !is_hex
+                && text.ends_with(['e', 'E']);
+            if !ch.is_ascii_alphanumeric()
+                && !matches!(ch, '_' | '.')
+                && !is_exponent_sign
+            {
                 break;
             }
             text.push(ch);
             self.advance();
         }
 
-        if self.peek() == Some('.') {
-            return Err(LexError {
-                message: "Floating-point numbers are not supported".to_string(),
-                location: loc,
-            });
-        }
-
-        let is_hex = text.starts_with("0x") || text.starts_with("0X");
-        let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
-        let value = if is_hex {
-            u32::from_str_radix(&digits[2..], 16).map(|n| n as i32)
-        } else if digits.len() > 1 && digits.starts_with('0') {
-            u32::from_str_radix(&digits[1..], 8).map(|n| n as i32)
-        } else {
-            digits.parse::<i32>()
+        let lower = text.to_lowercase();
+        let hex = lower.strip_prefix("0x");
+        let token = match hex {
+            None if lower.contains(['.', 'e']) => float_token(&lower, loc),
+            _ => integer_token(&lower, hex, loc),
         };
-
-        value
-            .map(|n| Token::IntLiteral(n, loc))
-            .map_err(|_| LexError {
-                message: format!("Invalid integer literal: {}", text),
-                location: loc,
-            })
+        token.ok_or_else(|| LexError {
+            message: format!("Invalid number: {}", text),
+            location: loc,
+        })
     }
 
     /// Parse identifier or keyword
@@ -702,6 +859,17 @@ impl Lexer {
             "int" => Token::Int(loc),
             "char" => Token::Char(loc),
             "void" => Token::Void(loc),
+            "short" => Token::TypeWord(TypeWord::Short, loc),
+            "long" => Token::TypeWord(TypeWord::Long, loc),
+            "signed" => Token::TypeWord(TypeWord::Signed, loc),
+            "unsigned" => Token::TypeWord(TypeWord::Unsigned, loc),
+            "float" => Token::TypeWord(TypeWord::Float, loc),
+            "double" => Token::TypeWord(TypeWord::Double, loc),
+            "static" => Token::Specifier(Specifier::Static, loc),
+            "extern" => Token::Specifier(Specifier::Extern, loc),
+            "inline" | "register" | "volatile" | "restrict" => {
+                Token::Specifier(Specifier::Hint, loc)
+            }
             "struct" => Token::Struct(loc),
             "const" => Token::Const(loc),
             "enum" => Token::Enum(loc),
@@ -781,9 +949,8 @@ impl Lexer {
         })
     }
 
-    /// Apply `#define` and `#undef`; skip every other directive.
-    fn preprocessor_directive(&mut self) -> Result<(), LexError> {
-        let loc = self.current_location();
+    /// Read the rest of the line, joining lines that end in `\\`.
+    fn directive_line(&mut self) -> String {
         let mut line = String::new();
         while let Some(ch) = self.advance() {
             match ch {
@@ -795,18 +962,146 @@ impl Lexer {
                 _ => line.push(ch),
             }
         }
+        line
+    }
 
-        let directive = line[1..].trim_start();
-        let argument = |keyword| {
-            directive
-                .strip_prefix(keyword)
-                .filter(|rest: &&str| rest.starts_with([' ', '\t']))
-        };
-        if let Some(definition) = argument("define") {
-            self.macros.define(definition, loc)?;
-        } else if let Some(name) = argument("undef") {
-            self.macros.undefine(name);
+    /// Apply the directive at the current `#`. Unknown ones are skipped.
+    fn preprocessor_directive(&mut self) -> Result<(), LexError> {
+        let location = self.current_location();
+        let line = self.directive_line();
+        let (name, argument) = split_directive(&line);
+        let error = |message: String| LexError { message, location };
+
+        match name {
+            "define" => self.macros.define(argument, location)?,
+            "undef" => self.macros.undefine(argument),
+            "include" => self.include(argument, location)?,
+            "pragma" if argument.trim() == "once" => {
+                self.once.insert(self.path.clone());
+            }
+            "error" => {
+                return Err(error(format!("#error {}", argument.trim())));
+            }
+            "if" | "ifdef" | "ifndef" => {
+                let holds = self.condition(name, argument, location)?;
+                self.conditions.push(holds);
+                if !holds {
+                    self.skip_branches(location)?;
+                }
+            }
+            "elif" | "else" | "endif" => {
+                if self.conditions.is_empty() {
+                    return Err(error(format!("#{} without #if", name)));
+                }
+                // Reached at the end of a branch that was used
+                if name == "endif" {
+                    self.conditions.pop();
+                } else {
+                    self.skip_branches(location)?;
+                }
+            }
+            _ => {}
         }
+        Ok(())
+    }
+
+    /// Whether the condition of `#if`, `#ifdef`, `#ifndef`, or `#elif` holds.
+    fn condition(
+        &self,
+        name: &str,
+        argument: &str,
+        location: SourceLocation,
+    ) -> Result<bool, LexError> {
+        match name {
+            "ifdef" => Ok(self.macros.is_defined(argument)),
+            "ifndef" => Ok(!self.macros.is_defined(argument)),
+            _ => {
+                let mut tokens = Lexer::raw_tokens(argument, location)?;
+                self.macros.replace_defined(&mut tokens);
+                let tokens = self.macros.expand(tokens)?;
+                evaluate_condition(tokens, location)
+            }
+        }
+    }
+
+    /// Skip lines until a branch of the innermost `#if` applies, or its
+    /// `#endif`.
+    fn skip_branches(&mut self, start: SourceLocation) -> Result<(), LexError> {
+        let mut depth = 0;
+        while !self.is_at_end() {
+            let location = self.current_location();
+            let line = self.directive_line();
+            if !line.trim_start().starts_with('#') {
+                continue;
+            }
+            let (name, argument) = split_directive(line.trim_start());
+            match name {
+                "if" | "ifdef" | "ifndef" => depth += 1,
+                "endif" if depth > 0 => depth -= 1,
+                "endif" => {
+                    self.conditions.pop();
+                    return Ok(());
+                }
+                "elif" | "else" if depth == 0 => {
+                    let was_used = self.conditions.last() == Some(&true);
+                    let holds = !was_used
+                        && (name == "else"
+                            || self.condition(name, argument, location)?);
+                    if holds {
+                        if let Some(used) = self.conditions.last_mut() {
+                            *used = true;
+                        }
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(LexError {
+            message: "#if without #endif".to_string(),
+            location: start,
+        })
+    }
+
+    /// Continue in the file of `#include "file.h"`.
+    fn include(
+        &mut self,
+        argument: &str,
+        location: SourceLocation,
+    ) -> Result<(), LexError> {
+        let quoted = argument.trim_start().strip_prefix('"');
+        let name = quoted.and_then(|rest| rest.split_once('"'));
+        let (Some((name, _)), Some(files)) = (name, &self.files) else {
+            return Ok(());
+        };
+        let path = self.path.with_file_name(name);
+        // The CS 136 library is built in, but a file with its name is preferred
+        if name == "cs136.h" && !path.exists() {
+            return Ok(());
+        }
+        if self.once.contains(&path) {
+            return Ok(());
+        }
+        if self.includes.len() >= MAX_INCLUDE_DEPTH {
+            return Err(LexError {
+                message: format!("'{}' includes itself", name),
+                location,
+            });
+        }
+
+        let mut files = files.borrow_mut();
+        let index = files.load(&path).map_err(|e| LexError {
+            message: format!("Cannot read '{}': {}", name, e),
+            location,
+        })?;
+        let (text, line, path) = files.file(index);
+        self.includes.push(IncludeState {
+            input: std::mem::replace(&mut self.input, text.chars().collect()),
+            position: std::mem::replace(&mut self.position, 0),
+            line: std::mem::replace(&mut self.line, line),
+            column: std::mem::replace(&mut self.column, 1),
+            path: std::mem::replace(&mut self.path, path),
+        });
         Ok(())
     }
 
@@ -857,6 +1152,78 @@ impl Lexer {
     fn current_location(&self) -> SourceLocation {
         SourceLocation::new(self.line, self.column)
     }
+}
+
+/// Split `# name argument`.
+fn split_directive(line: &str) -> (&str, &str) {
+    let rest = line.strip_prefix('#').unwrap_or(line).trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    rest.split_at(end)
+}
+
+fn float_token(text: &str, loc: SourceLocation) -> Option<Token> {
+    let (value, ty) = match text.strip_suffix('f') {
+        Some(digits) => (Value::Float(digits.parse().ok()?), BaseType::Float),
+        None => {
+            let digits = text.strip_suffix('l').unwrap_or(text);
+            (Value::Double(digits.parse().ok()?), BaseType::Double)
+        }
+    };
+    Some(Token::NumberLiteral(value, ty, loc))
+}
+
+/// `hex` is the part of `text` after `0x`.
+fn integer_token(
+    text: &str,
+    hex: Option<&str>,
+    loc: SourceLocation,
+) -> Option<Token> {
+    let digits = text.trim_end_matches(['u', 'l']);
+    let suffix = &text[digits.len()..];
+    let is_unsigned = match suffix.matches('u').count() {
+        0 => false,
+        1 if !suffix.contains("lul") => true,
+        _ => return None,
+    };
+    let longs = suffix.matches('l').count();
+
+    let is_decimal = hex.is_none() && (digits == "0" || !text.starts_with('0'));
+    let value = if hex.is_some() {
+        u64::from_str_radix(digits.strip_prefix("0x")?, 16)
+    } else if is_decimal {
+        digits.parse()
+    } else {
+        u64::from_str_radix(digits, 8)
+    };
+    let value = i128::from(value.ok()?);
+
+    let types = match longs {
+        0 => &[
+            BaseType::Int,
+            BaseType::UInt,
+            BaseType::Long,
+            BaseType::ULong,
+        ][..],
+        1 => &[BaseType::Long, BaseType::ULong],
+        2 => &[BaseType::LongLong, BaseType::ULongLong],
+        _ => return None,
+    };
+    let ty = types.iter().find(|ty| {
+        // Decimal numbers become unsigned only with a `u`
+        let is_allowed = match ty.is_unsigned() {
+            true => is_unsigned || !is_decimal,
+            false => !is_unsigned,
+        };
+        let fits = Value::from_integer(value, ty)
+            .is_some_and(|v| v.as_integer() == Some(value));
+        is_allowed && fits
+    })?;
+    Some(match Value::from_integer(value, ty)? {
+        Value::Int(n) => Token::IntLiteral(n, loc),
+        value => Token::NumberLiteral(value, ty.clone(), loc),
+    })
 }
 
 #[cfg(test)]
@@ -919,9 +1286,60 @@ mod tests {
 
         match &tokens[0] {
             Token::StringLiteral(s, _) => {
-                assert_eq!(s, "hello\nworld");
+                assert_eq!(s, b"hello\nworld");
             }
             _ => panic!("Expected string literal"),
+        }
+    }
+
+    #[test]
+    fn numbers_have_the_first_type_that_holds_them() {
+        for (source, expected) in [
+            ("1.5", BaseType::Double),
+            (".5", BaseType::Double),
+            ("2e-3", BaseType::Double),
+            ("1.5f", BaseType::Float),
+            ("2147483648", BaseType::Long),
+            ("0xffffffff", BaseType::UInt),
+            ("1u", BaseType::UInt),
+            ("1UL", BaseType::ULong),
+            ("1ll", BaseType::LongLong),
+        ] {
+            let tokens = Lexer::new(source).tokenize().unwrap();
+            assert!(
+                matches!(&tokens[0], Token::NumberLiteral(_, ty, _) if *ty == expected),
+                "{source}: {tokens:?}"
+            );
+        }
+        for source in ["1.2.3", "09", "0x", "12abc", "99999999999999999999"] {
+            assert!(Lexer::new(source).tokenize().is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn conditions_choose_a_branch() {
+        for (source, expected) in [
+            ("#ifdef A\n1\n#else\n2\n#endif\n3", vec![2, 3]),
+            ("#ifndef A\n1\n#define A\n#endif\n3", vec![1, 3]),
+            (
+                "#define A 2\n#if A == 1\n1\n#elif A == 2\n2\n#else\n3\n#endif",
+                vec![2],
+            ),
+            ("#if 0\ndon't\n#if 1\n1\n#endif\n2\n#endif\n3", vec![3]),
+            ("#if defined(A) || !defined B\n1\n#endif", vec![1]),
+        ] {
+            let tokens = Lexer::new(source).tokenize().unwrap();
+            let numbers: Vec<i32> = tokens
+                .iter()
+                .filter_map(|token| match token {
+                    Token::IntLiteral(n, _) => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(numbers, expected, "{source}");
+        }
+        for source in ["#if 1\n1", "#ifdef A\n1", "#endif", "#if x +\n#endif"] {
+            assert!(Lexer::new(source).tokenize().is_err(), "{source}");
         }
     }
 

@@ -61,8 +61,9 @@ To only see the output and any error, run `crustty --no-ui file.c`.
 
 ## Supported C
 
-CRusTTY covers the C of a first course: `int`, `char`, structs, enums, pointers,
-arrays, control flow, macros, `malloc` and `printf`. It has no `float`.
+CRusTTY covers the C of the first courses at the University of Waterloo, CS 137
+and CS 136: all number types, structs, pointers, function pointers, arrays,
+macros, programs of several files, and most of the standard library.
 See [the full list](docs/guide.md#supported-c).
 
 ## Develop

@@ -20,15 +20,21 @@
 //! - [`super::ops::place`]: Resolving, reading, and writing lvalues
 //! - [`super::type_system`]: Type inference and compatibility
 
-use crate::interpreter::constants::{GLOBALS_FRAME, STACK_ADDRESS_START};
+use crate::interpreter::constants::{
+    FUNCTION_ADDRESS_START, GLOBALS_FRAME, STACK_ADDRESS_START,
+};
 use crate::interpreter::errors::RuntimeError;
+use crate::interpreter::prototypes::builtin_type;
+use crate::interpreter::random::Random;
 use crate::memory::{
     heap::{BlockState, Heap},
     stack::{LocalVar, Stack},
     value::Value,
 };
 use crate::parser::ast::{StructDef as AstStructDef, *};
-use crate::snapshot::{MockTerminal, Snapshot, SnapshotManager};
+use crate::snapshot::{
+    MockTerminal, Snapshot, SnapshotManager, TerminalLineKind,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -95,7 +101,7 @@ pub struct Interpreter {
     pub(crate) pointer_types: Arc<FxHashMap<u64, Type>>,
 
     /// Heap address of each string literal evaluated so far
-    pub(crate) string_literals: FxHashMap<String, u64>,
+    pub(crate) string_literals: FxHashMap<Vec<u8>, u64>,
 
     /// The addresses in `string_literals`; these blocks are read-only
     pub(crate) literal_addresses: FxHashSet<u64>,
@@ -103,11 +109,32 @@ pub struct Interpreter {
     /// Last runtime error that occurred during execution (if any)
     pub(crate) last_runtime_error: Option<RuntimeError>,
 
-    /// Accumulated stdin tokens (whitespace-split from all user input lines, shared across scanf calls)
-    pub(crate) stdin_tokens: Vec<String>,
+    /// All input so far, shared across reads
+    pub(crate) stdin: Vec<u8>,
 
-    /// Index of the next stdin token to consume during execution (reset to 0 on rerun)
-    pub(crate) stdin_token_index: usize,
+    /// Bytes of `stdin` that the program has read (reset to 0 on rerun)
+    pub(crate) stdin_position: usize,
+
+    /// Bytes of `stdin` that are shown in the terminal (reset to 0 on rerun)
+    pub(crate) stdin_echoed: usize,
+
+    /// First bytes of a printed character whose other bytes are still missing
+    pub(crate) unfinished_output: Option<(TerminalLineKind, Vec<u8>)>,
+
+    /// False after the program calls `trace_off`
+    pub(crate) is_tracing: bool,
+
+    /// Functions that a pointer was made to. The index gives the address.
+    pub(crate) pointed_functions: Vec<String>,
+
+    /// State of `rand`
+    pub(crate) random: Random,
+
+    /// Result of `time`, which stays the same so that a rerun does the same
+    pub(crate) start_time: i64,
+
+    /// The files of the program, to turn lines into file names
+    pub(crate) files: Vec<SourceFile>,
 
     /// Whether `scanf` returns EOF instead of pausing when the input runs out
     pub(crate) stdin_closed: bool,
@@ -183,8 +210,17 @@ impl Interpreter {
             string_literals: FxHashMap::default(),
             literal_addresses: FxHashSet::default(),
             last_runtime_error: None,
-            stdin_tokens: Vec::new(),
-            stdin_token_index: 0,
+            stdin: Vec::new(),
+            stdin_position: 0,
+            stdin_echoed: 0,
+            unfinished_output: None,
+            is_tracing: true,
+            pointed_functions: Vec::new(),
+            random: Random::new(1),
+            start_time: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs() as i64),
+            files: program.files,
             stdin_closed: false,
             paused_at_scanf: false,
             execution_finished: false,
@@ -206,15 +242,21 @@ impl Interpreter {
             .clone();
 
         let result = self.run_program(&main_fn);
+        self.flush_output();
         if let Err(e) = &result {
             // Record the state at the failing line
             if let Some(location) = e.location() {
                 self.current_location = *location;
             }
+            let is_exit = matches!(e, RuntimeError::Exit { .. });
+            if let RuntimeError::Exit { code, .. } = e {
+                self.return_value = Some(Value::Int(*code));
+            }
             let _ = self.take_snapshot();
 
             if e.is_execution_signal() {
-                self.paused_at_scanf = true;
+                self.paused_at_scanf = !is_exit;
+                self.execution_finished = is_exit;
                 return Ok(());
             }
             self.last_runtime_error = Some(e.clone());
@@ -241,13 +283,45 @@ impl Interpreter {
         }
 
         self.stack.push_frame("main".to_string(), None);
+        self.declare_main_params(&main_fn.params, main_fn.location)?;
         self.snapshot_at(main_fn.location)?;
         self.execute_statements(&main_fn.body)?;
         self.check_goto_resolved()
     }
 
+    /// Declare `argc` and `argv`. The only argument is the program's name.
+    fn declare_main_params(
+        &mut self,
+        params: &[Param],
+        location: SourceLocation,
+    ) -> Result<(), RuntimeError> {
+        for (i, param) in params.iter().enumerate() {
+            let value = if i == 0 {
+                Value::Int(1)
+            } else {
+                let name = self.string_literal_address(b"program", location)?;
+                let mut bytes = name.to_le_bytes().to_vec();
+                bytes.extend([0; 8]); // argv[argc] is NULL
+                let argv = self.allocate_heap(bytes.len())?;
+                let bytes: Vec<_> = bytes.into_iter().map(Some).collect();
+                self.write_bytes(argv, &bytes, location)?;
+                self.literal_addresses.insert(argv);
+                Value::Pointer(argv)
+            };
+            let value =
+                self.coerce_value_to_type(value, &param.param_type, location)?;
+            self.declare_local(
+                &param.name,
+                &param.param_type,
+                value,
+                location,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Reset all mutable execution state so we can rerun the same program.
-    /// Preserves the program, `stdin_tokens`, and `snapshot_memory_limit`.
+    /// Preserves the program, `stdin`, and `snapshot_memory_limit`.
     fn reset_for_rerun(&mut self) {
         self.stack = Stack::new();
         self.heap = Heap::default();
@@ -265,20 +339,34 @@ impl Interpreter {
         self.string_literals.clear();
         self.literal_addresses.clear();
         self.last_runtime_error = None;
-        self.stdin_token_index = 0;
+        self.stdin_position = 0;
+        self.stdin_echoed = 0;
+        self.unfinished_output = None;
+        self.is_tracing = true;
+        self.random = Random::new(1);
         self.paused_at_scanf = false;
         self.execution_finished = false;
         self.current_location = SourceLocation::new(1, 1);
     }
 
-    /// Provide a line of stdin input. The line is split by whitespace and tokens are appended
-    /// to the shared stdin queue (consumed across all scanf calls). The program is re-executed
-    /// with all accumulated tokens. After this call the interpreter is positioned at the
-    /// snapshot just after the scanf.
+    /// Provide a line of stdin input, without the newline. The program is
+    /// re-executed with all input so far. After this call the interpreter is
+    /// positioned at the snapshot just after the scanf.
     pub fn provide_scanf_input(
         &mut self,
         input: String,
     ) -> Result<(), RuntimeError> {
+        self.continue_with_input(input + "\n");
+        Ok(())
+    }
+
+    /// Provide the last input, after which reads return EOF.
+    pub fn provide_end_of_input(&mut self, input: String) {
+        self.close_input();
+        self.continue_with_input(input);
+    }
+
+    fn continue_with_input(&mut self, input: String) {
         let position_before = self.history_position;
         // An error is kept in `last_runtime_error` and reported when the user
         // steps to it
@@ -287,7 +375,6 @@ impl Interpreter {
         // the "at-scanf" snapshot (taken just before pausing); after rerun that
         // same index holds the completed-scanf state.
         self.jump_to(position_before);
-        Ok(())
     }
 
     /// Add input and run the program again from the start.
@@ -295,8 +382,7 @@ impl Interpreter {
         &mut self,
         input: String,
     ) -> Result<(), RuntimeError> {
-        let tokens = input.split_whitespace().map(str::to_string);
-        self.stdin_tokens.extend(tokens);
+        self.stdin.extend(input.into_bytes());
         self.reset_for_rerun();
         self.run()
     }
@@ -355,26 +441,62 @@ impl Interpreter {
     }
 
     /// Find a variable in the current frame, then among the globals
-    pub(crate) fn lookup_var(
-        &self,
-        name: &str,
-        location: SourceLocation,
-    ) -> Result<&LocalVar, RuntimeError> {
-        let frame = self
-            .stack
-            .current_frame()
-            .ok_or(RuntimeError::NoStackFrame { location })?;
+    pub(crate) fn find_var(&self, name: &str) -> Option<&LocalVar> {
         let globals = self
             .stack
             .frames()
             .first()
             .filter(|frame| frame.function_name == GLOBALS_FRAME);
-
-        frame
+        self.stack
+            .current_frame()?
             .get_var(name)
             .or_else(|| globals?.get_var(name))
-            .ok_or_else(|| RuntimeError::UndefinedVariable {
-                name: name.to_string(),
+    }
+
+    /// Type of a function of the program or the library, by name
+    pub(crate) fn function_type(&self, name: &str) -> Option<Type> {
+        let Some(function) = self.function_defs.get(name) else {
+            return builtin_type(name)
+                .map(|ty| Type::new(BaseType::Function(Arc::clone(ty))));
+        };
+        let params = &function.params;
+        let ty = FunctionType {
+            return_type: function.return_type.clone(),
+            params: params.iter().map(|p| p.param_type.clone()).collect(),
+            is_variadic: false,
+            is_unspecified: false,
+        };
+        Some(Type::new(BaseType::Function(Arc::new(ty))))
+    }
+
+    /// The address a pointer to the function `name` holds
+    pub(crate) fn function_address(&mut self, name: &str) -> u64 {
+        let known = self.pointed_functions.iter().position(|f| f == name);
+        let index = known.unwrap_or_else(|| {
+            self.pointed_functions.push(name.to_string());
+            self.pointed_functions.len() - 1
+        });
+        FUNCTION_ADDRESS_START + 16 * index as u64
+    }
+
+    /// The function that a function pointer points to
+    pub(crate) fn pointed_function_name(
+        &self,
+        pointer: &Value,
+        location: SourceLocation,
+    ) -> Result<String, RuntimeError> {
+        let address = pointer.as_pointer().unwrap_or(0);
+        if address == 0 {
+            return Err(RuntimeError::NullDereference {
+                address: None,
+                location,
+            });
+        }
+        function_at(&self.pointed_functions, address)
+            .map(str::to_string)
+            .ok_or_else(|| RuntimeError::InvalidPointer {
+                message: "not the address of a function".to_string(),
+                address: Some(address),
                 location,
             })
     }
@@ -418,11 +540,13 @@ impl Interpreter {
                 name,
                 var_type,
                 init,
+                sizes,
                 location,
             } => {
                 self.execute_var_decl(
                     name,
                     var_type,
+                    sizes,
                     init.as_deref(),
                     *location,
                 )?;
@@ -712,6 +836,16 @@ impl Interpreter {
         &self.function_defs
     }
 
+    /// The files the program was read from. Empty if it came from a string.
+    pub fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    /// Functions that a pointer was made to, for [`function_at`]
+    pub fn pointed_functions(&self) -> &[String] {
+        &self.pointed_functions
+    }
+
     /// Jump to the last snapshot
     pub fn jump_to_end(&mut self) {
         self.jump_to(usize::MAX);
@@ -761,6 +895,13 @@ impl Interpreter {
             location,
         }
     }
+}
+
+/// The function with this address, given [`Interpreter::pointed_functions`].
+pub fn function_at(functions: &[String], address: u64) -> Option<&str> {
+    let offset = address.checked_sub(FUNCTION_ADDRESS_START)?;
+    let name = functions.get(usize::try_from(offset / 16).ok()?)?;
+    (offset % 16 == 0).then_some(name)
 }
 
 /// Represents a parsed C function, stored by the interpreter after its initial scan of the AST.

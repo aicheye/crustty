@@ -18,14 +18,17 @@ Only remember two keys: `→` runs a line, `←` goes back.
 | Command | Does |
 |---|---|
 | `crustty file.c` | runs your program |
+| `crustty a.c b.c` | runs a program that is split over several files |
 | `crustty default` | runs the bundled example |
 | `crustty --no-ui file.c` | prints the output and any error, without the screen |
 | `crustty --help` | shows the commands |
 
-CRusTTY needs one `.c` file with a `main` function.
+One of the files needs a `main` function. A file that you include, such as
+`#include "list.h"`, also adds `list.c` from the same folder, so naming the file
+with `main` is enough.
 
 With `--no-ui`, `scanf` reads standard input. The exit code is the one `main`
-returns, or 1 after an error. A note says if heap memory was never freed.
+returns or gives to `exit`, or 1 after an error. A note says if heap memory was never freed.
 
 ## Keys
 
@@ -53,9 +56,9 @@ returns, or 1 after an error. A note says if heap memory was never freed.
 
 | Pane | Shows |
 |---|---|
-| Source Code | your program, with the line that ran last highlighted |
+| Source Code | the file that is running, with the line that ran last highlighted |
 | Call Stack | each function that is running, and its variables |
-| Heap Memory | each block from `malloc` or `calloc`, until you free it |
+| Heap Memory | each block from `malloc`, `calloc` or `realloc`, until you free it |
 | Terminal | what the program printed |
 | Stored Input | what you typed for `scanf` |
 
@@ -65,7 +68,11 @@ pointer, find its value among the addresses:
 | Address | Is in |
 |---|---|
 | `0x00000004` and up | the call stack |
+| `0x70000000` and up | a function, which is shown by its name |
 | `0x7fff0000` and up | the heap |
+
+More than 8 equal elements in a row share one line, such as
+`[3..1023] : [uninit]` in the call stack, or `× 1021` in the heap.
 
 `[uninit]` marks a variable that has no value yet. In the heap, `??` is a byte
 that has no value yet, and green bytes are the ones the last step changed.
@@ -74,10 +81,12 @@ that has no value yet, and green bytes are the ones the last step changed.
 
 ![A program waiting for a number](input.png)
 
-1. When the program reaches a `scanf`, type the input. `q` and the other letters
+1. When the program needs input, type the input. `q` and the other letters
    are typed too.
 2. Press `Enter`.
 3. Press `→` to go on.
+
+To end the input, so that `scanf` returns `EOF`, press `Ctrl+D`.
 
 `Esc` or `←` steps back out of the prompt. Your answers are kept when you step
 back, so to give different ones, quit and start again.
@@ -102,7 +111,9 @@ already freed. Press `←` to see what led to it. To go straight to an error, pr
 | Invalid pointer | the pointer's variable is gone, such as a local of a function that returned |
 | Attempted to modify const variable | you wrote to a `const` or a string literal |
 | Type error | the types do not match, such as an `int *` given to a `char *` |
-| Integer overflow | a result does not fit in an `int` |
+| Integer overflow | a result does not fit in its type, such as `int` |
+| Assertion failed | the condition of an `assert` is false |
+| Invalid printf format | the value does not match, such as `%d` for a `double` |
 | Stack overflow | a function keeps calling itself, over 1000 calls deep |
 | Snapshot memory limit exceeded | a loop never ends |
 
@@ -111,28 +122,39 @@ for C that is [not supported](#supported-c).
 
 ## Supported C
 
+This covers the C taught in CS 137 and CS 136 at the University of Waterloo.
+
 | | Works |
 |---|---|
-| types | `int`, `char`, `void`, structs, `enum`, `typedef`, pointers, arrays of any dimension |
-| declarations | globals, prototypes, `const`, initializer lists such as `{1, 2}` |
+| numbers | `int`, `char`, `short`, `long`, `long long`, `unsigned`, `float`, `double`, `bool`, `size_t`, `int32_t` and the like |
+| other types | structs, `enum`, `typedef`, pointers, function pointers, arrays of any dimension |
+| arrays | sizes known only at run time, such as `int a[n]`, and `int data[]` at the end of a struct |
+| declarations | globals, prototypes, `const`, `static`, `extern` |
+| initializers | `{1, 2}`, `{.x = 1}`, `{[3] = 1}`, `(struct point){1, 2}` |
 | control flow | `if`, `while`, `for`, `do`, `switch`, `break`, `continue`, `goto`, `return` |
 | operators | arithmetic, logic, bits, comparison, `?:`, `,`, `sizeof`, casts, `+=` and the like |
-| macros | `#define SIZE 10`, `#define MAX(a, b) ((a) > (b) ? (a) : (b))`, `#undef` |
-| input and output | `printf`, `scanf`, `puts`, `putchar` |
-| heap | `malloc`, `calloc`, `free` |
-| strings and memory | `strlen`, `strcpy`, `strcat`, `strcmp`, `memset`, `memcpy` |
-| other | `abs` |
+| preprocessor | `#define`, `#undef`, `#include`, `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`, `#pragma once` |
+
+These functions are built in, with or without their `#include`:
+
+| Header | Functions |
+|---|---|
+| `stdio.h` | `printf`, `fprintf`, `sprintf`, `snprintf`, `puts`, `fputs`, `putchar`, `putc`, `fputc`, `fflush`, `scanf`, `sscanf`, `getchar`, `getc`, `fgetc`, `gets`, `fgets` |
+| `stdlib.h` | `malloc`, `calloc`, `realloc`, `free`, `exit`, `abs`, `labs`, `llabs`, `atoi`, `atol`, `atof`, `rand`, `srand`, `qsort`, `bsearch` |
+| `string.h` | `strlen`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strcmp`, `strncmp`, `strchr`, `strrchr`, `strstr`, `strdup`, `memset`, `memcpy`, `memmove`, `memcmp`, `memchr` |
+| `math.h` | `sqrt`, `pow`, `fabs`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `exp`, `log` and most others |
+| others | `assert`, all of `ctype.h`, `time`, `clock`, `sleep`, `usleep` |
+| `cs136.h` | `read_int`, `read_char`, and the `trace_` functions |
+
+`sleep` does not wait, `clock` counts steps, and `time` stays the same during a
+run. `rand` gives the same numbers as gcc on Linux.
 
 | Does not work | Use instead |
 |---|---|
-| `float`, `double` | `int` |
-| `long`, `short`, `unsigned` | `int` |
-| `#` and `...` in macros | a function |
-| `static` | a global variable |
-| `union`, function pointers, files | |
-
-`#include` lines are skipped, because the functions above are built in. `#ifdef`
-and `#if` are skipped too, so the code between them always runs.
+| `union`, files | |
+| `long double` | `double` |
+| your own functions with `...` | an array and its length |
+| `#`, `##` and `...` in macros | a function |
 
 ## Troubleshooting
 

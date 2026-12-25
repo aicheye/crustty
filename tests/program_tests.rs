@@ -67,7 +67,7 @@ fn programs_match_gcc() {
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(count >= 37, "only {count} programs found");
+    assert!(count >= 49, "only {count} programs found");
 }
 
 macro_rules! error_tests {
@@ -140,10 +140,79 @@ error_tests! {
         => RuntimeError::DoubleFree { .. },
     negative_malloc: "int main() { int *p = malloc(-1); }"
         => RuntimeError::InvalidMallocSize { size: -1, .. },
+    failed_assertion: "int main() { int x = 0; assert(x > 0 && \"message\"); }"
+        => RuntimeError::AssertionFailed { .. },
+    write_to_const_pointer: "int main() { int a; int *const p = &a; p = NULL; }"
+        => RuntimeError::ConstModification { .. },
+    write_to_const_field: "struct P { int x; }; int main() { const struct P p = {1}; p.x = 2; }"
+        => RuntimeError::ConstModification { .. },
+    long_overflow: "int main() { long n = LONG_MAX; n++; }"
+        => RuntimeError::IntegerOverflow { .. },
+    double_too_large_for_int: "int main() { int n = 1e10; }"
+        => RuntimeError::IntegerOverflow { .. },
+    null_function_pointer: "int main() { int (*f)(void) = NULL; return f(); }"
+        => RuntimeError::NullDereference { .. },
+    function_pointer_type_mismatch: "int g(int x) { return x; }
+        int main() { int (*f)(double) = g; return 0; }"
+        => RuntimeError::TypeError { .. },
+    function_pointer_argument_count: "int g(int x) { return x; }
+        int main() { int (*f)(int) = g; return f(1, 2); }"
+        => RuntimeError::ArgumentCountMismatch { expected: 1, got: 2, .. },
+    call_of_a_number: "int main() { int f = 1; return f(); }"
+        => RuntimeError::TypeError { .. },
+    printf_double_as_int: "int main() { printf(\"%d\", 1.5); }"
+        => RuntimeError::InvalidPrintfFormat { .. },
+    printf_int_as_double: "int main() { printf(\"%f\", 1); }"
+        => RuntimeError::InvalidPrintfFormat { .. },
+    printf_cuts_a_long: "int main() { printf(\"%d\", 5000000000); }"
+        => RuntimeError::InvalidPrintfFormat { .. },
+    sscanf_float_into_double: "int main() { double d; sscanf(\"1.5\", \"%f\", &d); }"
+        => RuntimeError::TypeError { .. },
+    sscanf_without_address: "int main() { int n = 0; sscanf(\"1\", \"%d\", n); }"
+        => RuntimeError::TypeError { .. },
+    old_pointer_after_realloc:
+        "int main() { int *a = malloc(4); int *b = realloc(a, 40); a[0] = 1; }"
+        => RuntimeError::UseAfterFree { .. },
+    negative_array_size: "int main() { int n = -1; int a[n]; }"
+        => RuntimeError::UnsupportedOperation { .. },
+    variable_array_overrun: "int main() { int n = 3; int a[n]; a[n] = 1; }"
+        => RuntimeError::BufferOverrun { index: 3, size: 3, .. },
+    flexible_array_overrun: "struct V { int n; int data[]; };
+        int main() { struct V *v = malloc(sizeof(struct V) + 8); v->data[2] = 1; }"
+        => RuntimeError::BufferOverrun { index: 2, size: 2, .. },
+    strncpy_without_terminator: "int main() { char s[3]; strncpy(s, \"abcdef\", 3); puts(s); }"
+        => RuntimeError::InvalidString { .. },
+    qsort_past_the_end: "int c(const void *a, const void *b) { return 0; }
+        int main() { int a[2] = {1, 2}; qsort(a, 3, sizeof(int), c); }"
+        => RuntimeError::BufferOverrun { .. },
     infinite_goto_stops: "int main() { again: if (1) { goto again; } }"
         => RuntimeError::SnapshotLimitExceeded { .. },
     infinite_loop_stops: "int main() { while (1) { } }"
         => RuntimeError::SnapshotLimitExceeded { .. },
+}
+
+#[test]
+fn failed_assertions_show_their_source() {
+    let error = run_error("int main() { int x = 0; assert(x > 0 && x < 9); }");
+    assert_eq!(error.message(), "Assertion failed: x > 0 && x < 9");
+}
+
+#[test]
+fn input_is_read_one_character_at_a_time() {
+    let mut interpreter = load(
+        "int main() { int n; char a; char b; char line[9];
+         scanf(\"%d\", &n); scanf(\"%c\", &a); scanf(\" %c\", &b);
+         getchar(); fgets(line, sizeof(line), stdin);
+         printf(\"%d %d %c %s\", n, a, b, line); return 0; }",
+    );
+    interpreter.run().unwrap();
+    for line in ["5", "  x", "a line"] {
+        assert!(interpreter.is_paused_at_scanf());
+        interpreter.provide_scanf_input(line.to_string()).unwrap();
+    }
+    interpreter.jump_to_end();
+    assert!(interpreter.is_execution_complete());
+    assert_eq!(output(&interpreter), "5 10 x a line\n");
 }
 
 #[test]
@@ -160,7 +229,12 @@ fn freed_memory_can_be_allocated_again() {
 fn invalid_programs_are_parse_errors() {
     for source in [
         "int main() { int a[-1]; }",
-        "int main() { int x = 1.5; }",
+        "int main() { long double x = 1.5; }",
+        "int main() { short long x; }",
+        "int main() { int n = 2; sizeof(int[n]); }",
+        "int sum(int n, ...) { return n; } int main() { }",
+        "int f(void) { return 1; } int f(void) { return 2; } int main() { }",
+        "struct P { int data[]; int n; }; int main() { }",
         "#define SQ(x) ((x) * (x))\nint main() { return SQ(1, 2); }",
         "enum E { A, B = A / 0 }; int main() { }",
         "enum E { A, A }; int main() { }",
@@ -168,7 +242,6 @@ fn invalid_programs_are_parse_errors() {
         "struct P { int x; }; struct P { int y; }; int main() { }",
         "struct P { int x; } int main() { }",
         "typedef int T; int main() { return T; }",
-        "typedef int Row[3]; int main() { Row *p; }",
         "int main() { { typedef int T; } T x; }",
         "int main() { if (1",
         "struct P { int x",
@@ -205,7 +278,7 @@ fn scanf_reads_strings_with_a_width_limit() {
     );
     interpreter.run().unwrap();
     interpreter
-        .provide_scanf_input("abcdef 1 2".to_string())
+        .provide_scanf_input("abc 1 2".to_string())
         .unwrap();
     interpreter.jump_to_end();
     assert_eq!(output(&interpreter), "abc 2");

@@ -4,7 +4,7 @@ use super::formatting::format_value_styled;
 use super::memory::calculate_field_offsets;
 use super::rows::Rows;
 use crate::memory::{sizeof_type, value::Value};
-use crate::parser::ast::{BaseType, StructDef, Type};
+use crate::parser::ast::{display_name, BaseType, StructDef, Type};
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
     style::{Modifier, Style},
@@ -17,6 +17,8 @@ use std::ops::Range;
 
 pub(crate) struct RenderCtx<'s, S: BuildHasher> {
     pub struct_defs: &'s HashMap<String, StructDef, S>,
+    /// Functions that pointers point to
+    pub functions: &'s [String],
     pub content_width: usize,
     pub error_memory: Option<Range<u64>>,
 }
@@ -26,15 +28,19 @@ pub(crate) struct RenderCtx<'s, S: BuildHasher> {
 pub(crate) enum Label<'s> {
     Variable(&'s str),
     Field(&'s str),
-    Index(usize),
+    /// First and last index, which are the same for a single element
+    Index(usize, usize),
 }
 
 impl fmt::Display for Label<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Label::Variable(name) => write!(f, "{}", name),
+            Label::Variable(name) => write!(f, "{}", display_name(name)),
             Label::Field(name) => write!(f, ".{}", name),
-            Label::Index(index) => write!(f, "[{}]", index),
+            Label::Index(first, last) if first == last => {
+                write!(f, "[{}]", first)
+            }
+            Label::Index(first, last) => write!(f, "[{}..{}]", first, last),
         }
     }
 }
@@ -133,7 +139,7 @@ pub(crate) fn add_value<S: BuildHasher>(
             Span::styled(": ", fg),
         ];
         if is_leaf {
-            spans.extend(format_value_styled(value, ctx.struct_defs, 0));
+            spans.extend(format_value_styled(value, ctx.functions));
         }
         spans.push(Span::styled(
             entry.note,
@@ -151,17 +157,21 @@ pub(crate) fn add_value<S: BuildHasher>(
         Value::Array(elements) if !entry.ty.array_dims.is_empty() => {
             let ty = entry.ty.element_type();
             let size = sizeof_type(&ty, ctx.struct_defs);
-            let focus = error_index(entry.address, size, error);
-            rows.repeat(elements.len(), focus, |rows, index| {
+            let focus =
+                error_index(entry.address, size, error).filter(|_| !is_error);
+            let is_flat = !ty.is_array() && !ty.is_struct();
+            let is_same = |i: usize| elements[i] == elements[i + 1];
+            let add = |rows: &mut Rows, range: Range<usize>| {
                 let element = Entry {
-                    label: Label::Index(index),
-                    address: entry.address + (index * size) as u64,
+                    label: Label::Index(range.start, range.end - 1),
+                    address: entry.address + (range.start * size) as u64,
                     ty: &ty,
                     note: "",
                     indent: entry.indent + 1,
                 };
-                add_value(rows, element, &elements[index], ctx);
-            });
+                add_value(rows, element, &elements[range.start], ctx);
+            };
+            rows.repeat_runs(elements.len(), focus, is_flat, is_same, add);
         }
         Value::Struct(fields) => {
             let BaseType::Struct(name) = &entry.ty.base else {
@@ -172,7 +182,7 @@ pub(crate) fn add_value<S: BuildHasher>(
             };
             // Declaration order, which is also address order
             for (name, offset, _, ty) in
-                calculate_field_offsets(&def.fields, ctx.struct_defs)
+                calculate_field_offsets(def, ctx.struct_defs)
             {
                 let Some(value) = fields.get(&name) else {
                     continue;

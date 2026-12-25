@@ -1,123 +1,91 @@
-use crate::memory::sizeof_type;
-use crate::parser::ast::{struct_label, BaseType, Field, StructDef, Type};
+use super::formatting::{format_value, SHOWN_ELEMENTS};
+use crate::interpreter::encoding::decode;
+use crate::memory::{
+    field_offsets, sizeof_type, stack::InitState, value::Value,
+};
+use crate::parser::ast::{struct_label, BaseType, StructDef, Type};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-/// Calculate field offsets and types for a struct
+/// Name, offset, size, and type of each field of a struct
 pub(crate) fn calculate_field_offsets<S: BuildHasher>(
-    fields: &[Field],
+    def: &StructDef,
     struct_defs: &HashMap<String, StructDef, S>,
 ) -> Vec<(String, usize, usize, Type)> {
-    let mut current_offset = 0;
-    let mut result = Vec::with_capacity(fields.len());
-
-    for field in fields {
-        let size = sizeof_type(&field.field_type, struct_defs);
-        result.push((
-            field.name.clone(),
-            current_offset,
-            size,
-            field.field_type.clone(),
-        ));
-        current_offset += size;
-    }
-
-    result
+    field_offsets(def, struct_defs)
+        .map(|(field, offset)| {
+            let ty = &field.field_type;
+            let size = sizeof_type(ty, struct_defs);
+            (field.name.clone(), offset, size, ty.clone())
+        })
+        .collect()
 }
 
-/// Longest text [`read_typed_value`] returns for a type.
+/// Longest text [`read_typed_value`] returns for a type. A very long number,
+/// such as `-1.2345678901234567e-300`, can be longer.
 pub(crate) fn max_value_width(ty: &Type) -> usize {
     const PARTIAL: usize = "[partial]".len();
+    let count: usize = ty.array_dims.iter().flatten().product();
     let width = match &ty.base {
-        _ if ty.pointer_depth > 0 => "0x7fff0000".len(),
-        BaseType::Int => "-2147483648".len(),
+        _ if ty.is_pointer() || ty.pointer_depth > 0 => "0x7fff0000".len(),
         // A string and its quotes
-        BaseType::Char => ty.array_dims.iter().flatten().product::<usize>() + 2,
+        BaseType::Char if ty.is_array() => return PARTIAL.max(count + 2),
         BaseType::Struct(name) => struct_label(name).len(),
-        BaseType::Void => 1,
+        BaseType::Void | BaseType::Function(_) => 1,
+        BaseType::Bool => "false".len(),
+        BaseType::Char => "'\\x00'".len(),
+        BaseType::UChar => "255".len(),
+        BaseType::Short | BaseType::UShort => "-32768".len(),
+        BaseType::Int | BaseType::UInt => "-2147483648".len(),
+        BaseType::Float => "-3.4028235e38".len(),
+        BaseType::Double => "-0.3333333333333333".len(),
+        _ => "-9223372036854775808".len(),
     };
-    width.max(PARTIAL)
+    if !ty.is_array() {
+        return width.max(PARTIAL);
+    }
+    let shown = count.min(SHOWN_ELEMENTS + 1);
+    (shown * (width + 2)).max(PARTIAL)
 }
 
+/// The value of type `ty` in the first bytes of `data`, on one line.
 pub(crate) fn read_typed_value<S: BuildHasher>(
     data: &[u8],
     init_map: &[bool],
-    typ: &Type,
+    ty: &Type,
     struct_defs: &HashMap<String, StructDef, S>,
+    functions: &[String],
 ) -> Option<String> {
-    let size = sizeof_type(typ, struct_defs);
-    if data.len() < size || init_map.len() < size {
+    let size = sizeof_type(ty, struct_defs);
+    if data.len() < size || init_map.len() < size || ty.is_void() {
         return None;
     }
 
-    // Check if all required bytes are initialized
-    let all_initialized = init_map[0..size].iter().all(|&b| b);
-    if !all_initialized {
-        // Check if any bytes are initialized
-        let any_initialized = init_map[0..size].iter().any(|&b| b);
-        if any_initialized {
-            return Some("[partial]".to_string()); // Partially initialized
-        } else {
-            return Some("[uninit]".to_string()); // Completely uninitialized
-        }
+    let bytes: Vec<_> = data[..size]
+        .iter()
+        .zip(init_map)
+        .map(|(byte, is_set)| is_set.then_some(*byte))
+        .collect();
+    let value = decode(&bytes, ty, struct_defs);
+    let any_set = bytes.iter().any(Option::is_some);
+    match InitState::of(&value) {
+        InitState::Initialized => {}
+        _ if any_set => return Some("[partial]".to_string()),
+        _ => return Some("[uninit]".to_string()),
     }
 
-    match &typ.base {
-        _ if typ.pointer_depth > 0 => {
-            if size >= 4 {
-                // Assuming 32-bit pointers or similar size check
-                let mut bytes = [0u8; 4];
-                bytes.copy_from_slice(&data[0..4]);
-                let addr = u32::from_le_bytes(bytes);
-                if addr == 0 {
-                    Some("NULL".to_string())
-                } else {
-                    Some(format!("0x{:08x}", addr))
-                }
-            } else {
-                None
-            }
+    match (&value, &ty.base) {
+        (Value::Struct(_), BaseType::Struct(name)) => Some(struct_label(name)),
+        (Value::Array(_), BaseType::Char)
+            if ty.pointer_depth == 0 && ty.array_dims.len() == 1 =>
+        {
+            let end = data[..size].iter().position(|b| *b == 0);
+            let text = &data[..end.unwrap_or(size)];
+            let is_printable =
+                text.iter().all(|b| b.is_ascii_graphic() || *b == b' ');
+            (is_printable && !text.is_empty())
+                .then(|| format!("\"{}\"", String::from_utf8_lossy(text)))
         }
-        BaseType::Int => {
-            if size >= 4 {
-                let mut bytes = [0u8; 4];
-                bytes.copy_from_slice(&data[0..4]);
-                let value = i32::from_le_bytes(bytes);
-                Some(format!("{}", value))
-            } else {
-                None
-            }
-        }
-        BaseType::Char => {
-            if size == 1 {
-                let byte = data[0];
-                if byte.is_ascii_graphic() || byte == b' ' {
-                    Some(format!("'{}'", byte as char))
-                } else {
-                    Some(format!("'\\x{:02x}'", byte))
-                }
-            } else {
-                // Array of chars - try as string
-                let mut chars = String::new();
-                for &byte in &data[0..size] {
-                    if byte == 0 {
-                        break;
-                    }
-                    if byte.is_ascii_graphic() || byte == b' ' {
-                        chars.push(byte as char);
-                    } else {
-                        // Not a string if contains non-printable
-                        return None;
-                    }
-                }
-                if !chars.is_empty() {
-                    Some(format!("\"{}\"", chars))
-                } else {
-                    None
-                }
-            }
-        }
-        BaseType::Struct(name) => Some(struct_label(name)),
-        BaseType::Void => None,
+        _ => Some(format_value(&value, functions)),
     }
 }

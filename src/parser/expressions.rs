@@ -21,9 +21,16 @@
 //!
 //! All parsing methods are implemented as `pub(crate)` methods on the [`Parser`] struct.
 
+use crate::memory::value::Value;
 use crate::parser::ast::*;
-use crate::parser::lexer::Token;
+use crate::parser::lexer::{source_text, Token};
 use crate::parser::parse::{ParseError, Parser};
+use crate::parser::symbols::Symbol;
+
+/// Built-in functions that print the source of their argument.
+fn prints_source(name: &str) -> bool {
+    name == "assert" || name.starts_with("trace_")
+}
 
 impl Parser {
     /// Parse expression (top-level entry point), including the comma operator
@@ -270,6 +277,14 @@ impl Parser {
         let target_type = self.parse_type()?;
         self.expect_rparen("after cast type")?;
         let location = self.previous_location();
+        if self.check(&Token::LBrace(location)) {
+            let literal = AstNode::CompoundLiteral {
+                target_type,
+                init: Box::new(self.parse_initializer()?),
+                location,
+            };
+            return self.parse_postfix_of(literal);
+        }
         let expr = Box::new(self.parse_cast()?);
         Ok(AstNode::Cast {
             target_type,
@@ -377,8 +392,14 @@ impl Parser {
 
     /// Parse postfix (++ -- [] . -> ())
     fn parse_postfix(&mut self) -> Result<AstNode, ParseError> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_of(expr)
+    }
 
+    fn parse_postfix_of(
+        &mut self,
+        mut expr: AstNode,
+    ) -> Result<AstNode, ParseError> {
         loop {
             let loc = self.current_location();
 
@@ -421,27 +442,36 @@ impl Parser {
                 };
             } else if self.match_token(&Token::LParen(loc)) {
                 // Function call
+                let start = self.position;
                 let args = self.parse_argument_list()?;
+                let end = self.position;
                 self.expect_token(
                     &Token::RParen(self.current_location()),
                     "Expected ')' after function arguments",
                 )?;
 
-                // Extract function name from expr
-                let name = if let AstNode::Variable(n, _) = expr {
-                    n
-                } else {
-                    return Err(ParseError {
-                        message: "Function call must be on identifier"
-                            .to_string(),
+                expr = match expr {
+                    AstNode::Variable(name, _)
+                        if prints_source(&name)
+                            && self.symbols.get(&name).is_none() =>
+                    {
+                        AstNode::SourceCall {
+                            name,
+                            args,
+                            text: source_text(&self.tokens[start..end]),
+                            location: loc,
+                        }
+                    }
+                    AstNode::Variable(name, _) => AstNode::FunctionCall {
+                        name,
+                        args,
                         location: loc,
-                    });
-                };
-
-                expr = AstNode::FunctionCall {
-                    name,
-                    args,
-                    location: loc,
+                    },
+                    function => AstNode::IndirectCall {
+                        function: Box::new(function),
+                        args,
+                        location: loc,
+                    },
                 };
             } else {
                 break;
@@ -480,6 +510,11 @@ impl Parser {
             return Ok(AstNode::IntLiteral(n, loc));
         }
 
+        if let Token::NumberLiteral(value, ty, loc) = self.peek_token() {
+            self.advance();
+            return Ok(AstNode::NumberLiteral(value, ty, loc));
+        }
+
         // Character literal
         if let Token::CharLiteral(c, loc) = self.peek_token() {
             self.advance();
@@ -491,7 +526,7 @@ impl Parser {
             self.advance();
             // Adjacent literals are one string
             while let Token::StringLiteral(next, _) = self.peek_token() {
-                s.push_str(&next);
+                s.extend(next);
                 self.advance();
             }
             return Ok(AstNode::StringLiteral(s, loc));
@@ -504,18 +539,36 @@ impl Parser {
 
         // Identifier
         if let Token::Ident(name, loc) = self.peek_token() {
-            if let Some(value) = self.symbols.enum_constant(&name) {
-                self.advance();
-                return Ok(AstNode::IntLiteral(value, loc));
-            }
-            if self.symbols.typedef(&name).is_some() {
-                return Err(ParseError {
-                    message: format!("Expected a value, found type '{}'", name),
+            let node = match self.symbols.get(&name).cloned() {
+                Some(Symbol::Typedef(_)) => {
+                    return Err(ParseError {
+                        message: format!(
+                            "Expected a value, found type '{}'",
+                            name
+                        ),
+                        location: loc,
+                    });
+                }
+                Some(Symbol::Constant(Value::Int(n), _)) => {
+                    AstNode::IntLiteral(n, loc)
+                }
+                Some(Symbol::Constant(value, ty)) => {
+                    AstNode::NumberLiteral(value, ty, loc)
+                }
+                Some(Symbol::Stream(number)) => AstNode::Cast {
+                    target_type: Type::new(BaseType::Struct(
+                        "FILE".to_string(),
+                    ))
+                    .with_pointer(),
+                    // 0 would be a null pointer
+                    expr: Box::new(AstNode::IntLiteral(number + 1, loc)),
                     location: loc,
-                });
-            }
+                },
+                Some(Symbol::Static(unique)) => AstNode::Variable(unique, loc),
+                Some(Symbol::Variable) | None => AstNode::Variable(name, loc),
+            };
             self.advance();
-            return Ok(AstNode::Variable(name, loc));
+            return Ok(node);
         }
 
         // Parenthesized expression

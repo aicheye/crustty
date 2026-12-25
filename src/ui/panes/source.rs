@@ -116,17 +116,18 @@ pub fn highlight_source_code(line: &str) -> Line<'static> {
 fn get_keyword_style(word: &str, is_function: bool) -> Style {
     match word {
         "int" | "char" | "void" | "bool" | "float" | "double" | "long"
-        | "short" | "unsigned" | "signed" => {
+        | "short" | "unsigned" | "signed" | "size_t" => {
             Style::default().fg(DEFAULT_THEME.type_name) // Types
         }
         "struct" | "return" | "if" | "else" | "while" | "for" | "do"
         | "switch" | "case" | "default" | "break" | "continue" | "goto"
-        | "sizeof" | "typedef" | "enum" | "const" => {
+        | "sizeof" | "typedef" | "enum" | "const" | "static" | "extern"
+        | "restrict" => {
             Style::default()
                 .fg(DEFAULT_THEME.keyword)
                 .add_modifier(Modifier::BOLD) // Keywords
         }
-        "NULL" => Style::default().fg(DEFAULT_THEME.number), // Constants
+        "NULL" | "true" | "false" => Style::default().fg(DEFAULT_THEME.number), // Constants
         _ => {
             if is_function {
                 Style::default().fg(DEFAULT_THEME.function)
@@ -148,7 +149,10 @@ pub struct SourceScrollState {
 
 /// Data required to render the source pane
 pub struct SourceRenderData<'a> {
-    pub source_code: &'a str,
+    /// File name, if the program has more than one file
+    pub file: Option<&'a str>,
+    /// The lines of the file with the current line
+    pub lines: &'a [&'a str],
     pub current_line: usize,
     pub is_error: bool,
     pub is_scanf: bool,
@@ -171,11 +175,14 @@ pub fn render_source_pane(
     };
 
     let block = Block::default()
-        .title(" Source Code ")
+        .title(match data.file {
+            Some(file) => format!(" Source Code: {} ", file),
+            None => " Source Code ".to_string(),
+        })
         .borders(Borders::ALL)
         .border_style(border_style);
 
-    let lines: Vec<&str> = data.source_code.lines().collect();
+    let lines = data.lines;
     let total_lines = lines.len();
 
     // Calculate visible range

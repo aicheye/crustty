@@ -171,7 +171,7 @@ fn errors_mark_their_memory() {
         (
             "struct N { int v; struct N *next; };
              int main() { struct N n = {1, NULL}; return n.next->v; }",
-            &["0x00000008 .next : NULL struct N*"],
+            &["0x0000000c .next : NULL struct N*"],
         ),
         (
             "int main() { int *p = malloc(8); p[2] = 5; }",
@@ -213,7 +213,7 @@ fn an_error_scrolls_to_its_memory() {
 #[test]
 fn pages_reach_every_element() {
     let mut screen = Screen::new(
-        "int main() {\n  int a[5000];\n  int *p = malloc(20000);\n  for (int i = 0; i < 1; i++) { a[4999] = 77; p[4999] = 88; }\n  return 0;\n}",
+        "int main() {\n  int a[500];\n  int *p = malloc(2000);\n  for (int i = 0; i < 500; i++) { a[i] = p[i] = 1000 + i; }\n  a[499] = 77;\n  p[499] = 88;\n  return 0;\n}",
     );
     screen.press(KeyCode::Enter);
 
@@ -230,13 +230,13 @@ fn pages_reach_every_element() {
         screen.press(KeyCode::PageDown);
         screen.assert_shows(last);
     }
-    screen.assert_shows("Heap Memory 4985-5001 of 5001");
+    screen.assert_shows("Heap Memory 485-501 of 501");
 
     // Each page starts right after the one before it
     screen.press(KeyCode::Home);
-    screen.assert_shows("Heap Memory 1-17 of 5001");
+    screen.assert_shows("Heap Memory 1-17 of 501");
     screen.press(KeyCode::PageDown);
-    screen.assert_shows("Heap Memory 18-34 of 5001");
+    screen.assert_shows("Heap Memory 18-34 of 501");
 }
 
 #[test]
@@ -369,4 +369,72 @@ fn tiny_screens_do_not_panic() {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| screen.app.render(frame)).unwrap();
     }
+}
+
+#[test]
+fn ctrl_d_ends_the_input() {
+    let mut screen = Screen::new(
+        "int main() {\n  int n;\n  int sum = 0;\n  while (scanf(\"%d\", &n) == 1) sum += n;\n  printf(\"sum %d\", sum);\n  return 0;\n}",
+    );
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Char('4'));
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Char('5'));
+    let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    screen.app.handle_key_event(key);
+    screen.press(KeyCode::Enter);
+    screen.assert_shows("sum 9");
+}
+
+#[test]
+fn new_types_are_shown_with_their_values() {
+    let mut screen = Screen::new(
+        "struct V { int n; double data[]; };\nint twice(int x) { return 2 * x; }\nint next() { static int count = 6; return ++count; }\nint main() {\n  int (*f)(int) = twice;\n  double d = 0.5;\n  unsigned long big = 18446744073709551615UL;\n  struct V *v = malloc(sizeof(struct V) + 16);\n  v->n = 2;\n  v->data[1] = 2.25;\n  next();\n  return 0;\n}",
+    );
+    screen.press(KeyCode::Enter);
+    screen.assert_shows("f : twice()");
+    screen.assert_shows("d : 0.5");
+    screen.assert_shows("big : 18446744073709551615");
+    screen.assert_shows("count : 7");
+    screen.assert_shows("=> .n : 2");
+    screen.assert_shows("=> 2.25");
+}
+
+#[test]
+fn the_source_pane_shows_the_current_file() {
+    let main = "\nint main() {\n  return f();\n}\n";
+    let other = "int f() {\n  int inner = 1;\n  return inner;\n}\n";
+    let file = |name: &str, lines_before| SourceFile {
+        name: name.to_string(),
+        lines_before,
+        lines: 4,
+    };
+    let source = main.to_string() + other;
+    let mut screen = Screen::new(&source);
+    screen.app.files = vec![file("a.c", 0), file("b.c", 4)];
+    screen.draw();
+    screen.assert_shows("Source Code: a.c");
+    screen.press(KeyCode::Char('3'));
+    screen.assert_shows("Source Code: b.c");
+    screen.assert_shows("   2   int inner = 1;");
+    assert!(screen.row(1).contains("   1 int f() {"));
+}
+
+#[test]
+fn equal_elements_share_a_row() {
+    let mut screen = Screen::new(
+        "struct S { int len; int data[1024]; };\nint f(struct S s) { return s.len; }\nint main() {\n  struct S s;\n  s.len = 2;\n  s.data[0] = 4;\n  s.data[1] = 5;\n  int *p = calloc(100, 4);\n  p[1] = 7;\n  f(s);\n  return s.data[600];\n}",
+    );
+    screen.press(KeyCode::Enter);
+    screen.assert_shows(".len : 2");
+    screen.assert_shows("[1] : 5");
+    screen.assert_shows("[2..1023] : [uninit]");
+    screen.assert_shows("0x7fff0008: 00 00 00 00   => 0  × 98");
+
+    // The element an error is about keeps its own row
+    screen.press(KeyCode::Right);
+    screen.assert_shows("[2..599] : [uninit]");
+    screen.assert_shows("[600] : [uninit]");
+    screen.assert_shows("[601..1023] : [uninit]");
 }

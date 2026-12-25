@@ -18,8 +18,10 @@
 //! maintaining access to the shared parser state.
 
 use crate::parser::ast::*;
-use crate::parser::lexer::{LexError, Lexer, Token};
+use crate::parser::lexer::{LexError, Lexer, Specifier, Token};
+use crate::parser::project::link;
 use crate::parser::symbols::SymbolTable;
+use rustc_hash::FxHashMap;
 use std::fmt;
 
 /// Parser error type
@@ -56,34 +58,96 @@ pub struct Parser {
     pub(crate) position: usize,
     /// Location of the name in the most recently parsed declarator
     pub(crate) previous_name_location: SourceLocation,
+    /// `static` or `extern`, if the most recently parsed type had it
+    pub(crate) storage: Option<Specifier>,
+    /// Parameters of the function in the most recently parsed declarator
+    pub(crate) params: Vec<Param>,
+    /// Array sizes in the current declarator that are not constant
+    pub(crate) sizes: Vec<AstNode>,
+    /// Name of the function that is being parsed
+    pub(crate) function: Option<String>,
+    /// Name of the file, if the program has several `.c` files
+    pub(crate) unit: Option<String>,
+    /// Structs of the other `.c` files, and where they are defined
+    pub(crate) other_structs: FxHashMap<String, SourceLocation>,
+    /// Structs whose name another `.c` file uses for a different one
+    pub(crate) renamed_structs: FxHashMap<String, String>,
     /// Typedefs and enum constants in scope
     pub(crate) symbols: SymbolTable,
     /// Structs defined so far that are not yet in the program
     pub(crate) new_structs: Vec<AstNode>,
+    /// `static` variables of the function that is being parsed
+    pub(crate) static_locals: Vec<AstNode>,
 }
 
 impl Parser {
     pub fn new(source: &str) -> Result<Self, ParseError> {
         let mut lexer = Lexer::new(source);
-        let tokens = lexer.tokenize()?;
-        Ok(Self {
+        Ok(Self::from_tokens(lexer.tokenize()?))
+    }
+
+    /// Parse tokens, of which the last must be [`Token::Eof`].
+    pub(crate) fn from_tokens(tokens: Vec<Token>) -> Self {
+        Self {
             tokens,
             position: 0,
             previous_name_location: SourceLocation::new(1, 1),
+            storage: None,
+            params: Vec::new(),
+            sizes: Vec::new(),
+            function: None,
+            unit: None,
+            other_structs: FxHashMap::default(),
+            renamed_structs: FxHashMap::default(),
             symbols: SymbolTable::new(),
             new_structs: Vec::new(),
-        })
+            static_locals: Vec::new(),
+        }
+    }
+
+    /// Say that this is the file `name` of a program with several `.c` files.
+    /// `nodes` is what the files before it define.
+    pub(crate) fn set_unit(&mut self, name: String, nodes: &[AstNode]) {
+        for node in nodes {
+            if let AstNode::StructDef { name, location, .. } = node {
+                self.other_structs.insert(name.clone(), *location);
+            }
+        }
+        // `struct node {`: the name may be used before it is defined
+        for tokens in self.tokens.windows(3) {
+            let [Token::Struct(location), Token::Ident(tag, _), Token::LBrace(_)] =
+                tokens
+            else {
+                continue;
+            };
+            let other = self.other_structs.get(tag);
+            if other.is_some_and(|other| other != location) {
+                let unique = format!("{tag}{QUALIFIER}{name}");
+                self.renamed_structs.insert(tag.clone(), unique);
+            }
+        }
+        self.unit = Some(name);
     }
 
     /// Parse the entire program (top-level declarations)
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
-        let mut program = Program::new();
+        let mut nodes = Vec::new();
+        self.parse_unit(&mut nodes)?;
+        Ok(Program {
+            nodes: link(nodes)?,
+            files: Vec::new(),
+        })
+    }
 
+    /// Parse all declarations and append them to `nodes`.
+    pub(crate) fn parse_unit(
+        &mut self,
+        nodes: &mut Vec<AstNode>,
+    ) -> Result<(), ParseError> {
         while !self.is_at_end() {
-            self.parse_top_level_declaration(&mut program.nodes)?;
+            self.parse_top_level_declaration(nodes)?;
         }
-
-        Ok(program)
+        Ok(())
     }
 
     // ===== Helper methods =====
@@ -98,6 +162,8 @@ impl Parser {
             Token::Int(_)
             | Token::Char(_)
             | Token::Void(_)
+            | Token::TypeWord(..)
+            | Token::Specifier(..)
             | Token::Struct(_)
             | Token::Enum(_)
             | Token::Const(_) => true,

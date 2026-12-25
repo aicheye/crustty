@@ -28,7 +28,7 @@ use crate::memory::{
     stack::{InitState, LocalVar, Stack},
     value::Value,
 };
-use crate::parser::ast::StructDef;
+use crate::parser::ast::{display_name, StructDef};
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
     layout::Rect,
@@ -46,6 +46,8 @@ use std::sync::Arc;
 pub struct StackRenderData<'a, S: BuildHasher, T: BuildHasher> {
     pub stack: &'a Stack,
     pub struct_defs: &'a HashMap<String, StructDef, S>,
+    /// Functions that pointers point to
+    pub functions: &'a [String],
     pub source_code: &'a str,
     pub return_value: Option<&'a Value>,
     pub function_defs: &'a HashMap<String, Arc<FunctionDef>, T>,
@@ -63,6 +65,7 @@ pub fn render_stack_pane<S: BuildHasher, T: BuildHasher>(
     let width = area.width.saturating_sub(2) as usize; // borders
     let ctx = RenderCtx {
         struct_defs: data.struct_defs,
+        functions: data.functions,
         content_width: width,
         error_memory: data.error_memory,
     };
@@ -160,7 +163,7 @@ fn frame_header(depth: usize, function: &str) -> Line<'static> {
     let name = if function == GLOBALS_FRAME {
         "globals".to_string()
     } else {
-        format!("{}()", function)
+        format!("{}()", display_name(function))
     };
     Line::from(vec![
         Span::styled("▸ ", Style::default().fg(DEFAULT_THEME.secondary)),
@@ -187,7 +190,7 @@ fn call_lines(
     let mut spans = vec![
         Span::styled(format!("  ↪ [{}] ", depth), comment),
         Span::styled(
-            format!("{}()", caller),
+            format!("{}()", display_name(caller)),
             Style::default().fg(DEFAULT_THEME.muted_function),
         ),
         Span::styled(" → ", comment),
@@ -220,14 +223,12 @@ fn return_line<S: BuildHasher>(
         Span::styled("     ↖ return ", style.add_modifier(Modifier::BOLD)),
         Span::styled(": ", style),
     ];
-    spans.extend(
-        format_value_styled(value, ctx.struct_defs, 0)
-            .into_iter()
-            .map(|span| {
-                let style = span.style.fg(DEFAULT_THEME.return_value);
-                Span::styled(span.content, style)
-            }),
-    );
+    spans.extend(format_value_styled(value, ctx.functions).into_iter().map(
+        |span| {
+            let style = span.style.fg(DEFAULT_THEME.return_value);
+            Span::styled(span.content, style)
+        },
+    ));
     let type_name =
         Span::styled(type_name, Style::default().fg(DEFAULT_THEME.type_name));
     aligned_line(spans, type_name, ctx.content_width)
