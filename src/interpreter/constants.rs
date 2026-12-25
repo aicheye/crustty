@@ -7,6 +7,7 @@
 //! | Region | Base address  | Direction |
 //! |--------|---------------|-----------|
 //! | Stack  | `0x0000_0004` | grows up (addresses are never reused) |
+//! | Functions | `0x7000_0000` | grows up (one address per function) |
 //! | Heap   | `0x7fff_0000` | grows up (gaps between blocks) |
 
 /// Starting address for heap allocations.
@@ -15,6 +16,10 @@
 /// heap and stack address ranges visually distinct in the UI and prevents
 /// accidental overlap for programs that don't allocate excessively.
 pub const HEAP_ADDRESS_START: u64 = 0x7fff_0000;
+
+/// Address of the first function that a pointer is made to. Each function has
+/// an address, but nothing can be read there.
+pub const FUNCTION_ADDRESS_START: u64 = 0x7000_0000;
 
 /// Minimum unallocated space after each heap block, and the block alignment.
 pub const HEAP_BLOCK_GAP: u64 = 16;

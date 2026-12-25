@@ -23,7 +23,7 @@
 //! - Switch statements support fallthrough behavior matching C semantics
 
 use crate::interpreter::encoding::default_value;
-use crate::interpreter::engine::{ControlFlow, Interpreter};
+use crate::interpreter::engine::{ControlFlow, FunctionDef, Interpreter};
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::{sizeof_type, stack::InitState, value::Value};
 use crate::parser::ast::*;
@@ -158,12 +158,15 @@ impl Interpreter {
                 AstNode::VarDecl {
                     name,
                     var_type,
+                    sizes,
                     location,
                     ..
-                } if var_type.array_dims.first() != Some(&None) => {
+                } if var_type.array_dims != [None] => {
                     let frame = self.stack.current_frame();
                     if !frame.is_some_and(|f| f.is_declared_in_scope(name)) {
-                        self.execute_var_decl(name, var_type, None, *location)?;
+                        self.execute_var_decl(
+                            name, var_type, sizes, None, *location,
+                        )?;
                     }
                 }
                 AstNode::Declarations { decls, .. } => {
@@ -194,16 +197,26 @@ impl Interpreter {
         &mut self,
         name: &str,
         var_type: &Type,
+        sizes: &[AstNode],
         init: Option<&AstNode>,
         location: SourceLocation,
     ) -> Result<(), RuntimeError> {
+        let var_type = &self.evaluate_sizes(var_type, sizes)?;
+
         // Reject declarations of incomplete types (unknown or self-referential
         // structs) before we try to size them.
         self.ensure_type_complete(var_type, location)?;
 
         self.check_variable_size(var_type, location)?;
 
-        if var_type.array_dims.first() == Some(&None) {
+        let is_list = matches!(init, Some(AstNode::InitList { .. }));
+        let is_unsized = match &var_type.array_dims[..] {
+            [None] => true,
+            // Without a list, `int (*p)[3]`
+            [None, ..] => is_list,
+            _ => false,
+        };
+        if is_unsized {
             // `int a[] = {1, 2}`: the initializer decides the size
             let Some(init) = init else {
                 return Err(RuntimeError::UnsupportedOperation {
@@ -239,7 +252,31 @@ impl Interpreter {
         Ok(())
     }
 
-    fn check_variable_size(
+    /// Fill in the array sizes that are only known when the program runs. There
+    /// is one expression for each dimension of size 0.
+    fn evaluate_sizes(
+        &mut self,
+        ty: &Type,
+        sizes: &[AstNode],
+    ) -> Result<Type, RuntimeError> {
+        let mut ty = ty.clone();
+        let unknown = ty.array_dims.iter_mut().filter(|d| **d == Some(0));
+        for (dim, size) in unknown.zip(sizes) {
+            let location = *size.location();
+            let value = self.evaluate_expr(size)?;
+            let n = value.as_integer().unwrap_or(0);
+            if n <= 0 {
+                return Err(RuntimeError::UnsupportedOperation {
+                    message: format!("Array size must be positive, got {}", n),
+                    location,
+                });
+            }
+            *dim = Some(usize::try_from(n).unwrap_or(usize::MAX));
+        }
+        Ok(ty)
+    }
+
+    pub(crate) fn check_variable_size(
         &self,
         ty: &Type,
         location: SourceLocation,
@@ -332,6 +369,39 @@ impl Interpreter {
         args: &[AstNode],
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
+        if self.find_var(name).is_some() {
+            let pointer = AstNode::Variable(name.to_string(), location);
+            return self.execute_indirect_call(&pointer, args, location);
+        }
+        self.call_function(name, args, location)
+    }
+
+    /// Call through a function pointer.
+    pub(crate) fn execute_indirect_call(
+        &mut self,
+        function: &AstNode,
+        args: &[AstNode],
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
+        let ty = self.infer_expr_type(function)?.decay();
+        if ty.pointed_function().is_none() {
+            return Err(RuntimeError::TypeError {
+                expected: "function".to_string(),
+                got: ty.to_string(),
+                location,
+            });
+        }
+        let value = self.evaluate_expr(function)?;
+        let name = self.pointed_function_name(&value, location)?;
+        self.call_function(&name, args, location)
+    }
+
+    fn call_function(
+        &mut self,
+        name: &str,
+        args: &[AstNode],
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
         // A program's own function takes priority over a built-in
         if !self.function_defs.contains_key(name) {
             if let Some(result) = self.call_builtin(name, args, location) {
@@ -341,30 +411,57 @@ impl Interpreter {
         self.call_user_function(name, args, location)
     }
 
-    pub(crate) fn call_user_function(
+    /// Definition of a function, checked for the number of arguments.
+    fn function_to_call(
+        &self,
+        name: &str,
+        arg_count: usize,
+        location: SourceLocation,
+    ) -> Result<Arc<FunctionDef>, RuntimeError> {
+        let function =
+            self.function_defs.get(name).cloned().ok_or_else(|| {
+                RuntimeError::UndefinedFunction {
+                    name: display_name(name).to_string(),
+                    location,
+                }
+            })?;
+        if arg_count != function.params.len() {
+            return Err(RuntimeError::ArgumentCountMismatch {
+                function: display_name(name).to_string(),
+                expected: function.params.len(),
+                got: arg_count,
+                location,
+            });
+        }
+        Ok(function)
+    }
+
+    fn call_user_function(
         &mut self,
         name: &str,
         args: &[AstNode],
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
         self.snapshot_at(location)?;
+        let function = self.function_to_call(name, args.len(), location)?;
 
-        let func_def =
-            self.function_defs.get(name).cloned().ok_or_else(|| {
-                RuntimeError::UndefinedFunction {
-                    name: name.to_string(),
-                    location,
-                }
-            })?;
-
-        if args.len() != func_def.params.len() {
-            return Err(RuntimeError::ArgumentCountMismatch {
-                function: name.to_string(),
-                expected: func_def.params.len(),
-                got: args.len(),
-                location,
-            });
+        let mut values = Vec::new();
+        for (arg, param) in args.iter().zip(&function.params) {
+            self.check_conversion(arg, &param.param_type)?;
+            values.push(self.evaluate_expr(arg)?);
         }
+        self.run_function(name, values, location)
+    }
+
+    /// Run one of the program's functions with arguments that are already
+    /// evaluated.
+    pub(crate) fn run_function(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        location: SourceLocation,
+    ) -> Result<Value, RuntimeError> {
+        let func_def = self.function_to_call(name, args.len(), location)?;
 
         // Guard against unbounded recursion: cap the number of active call
         // frames so runaway recursion fails with a clean diagnostic instead of
@@ -376,20 +473,15 @@ impl Interpreter {
             });
         }
 
-        let mut arg_values = Vec::new();
-        for (arg, param) in args.iter().zip(&func_def.params) {
-            self.check_conversion(arg, &param.param_type)?;
-            arg_values.push(self.evaluate_expr(arg)?);
-        }
-
         self.execution_depth += 1;
         self.stack.push_frame(name.to_string(), Some(location));
 
         let frame_start = self.next_stack_address;
-        for (param, value) in func_def.params.iter().zip(arg_values) {
-            let ty = &param.param_type;
-            let value = self.coerce_value_to_type(value, ty, location)?;
-            self.declare_local(&param.name, ty, value, location)?;
+        for (param, value) in func_def.params.iter().zip(args) {
+            // A size such as the `n` in `int a[][n]` is an earlier parameter
+            let ty = self.evaluate_sizes(&param.param_type, &param.sizes)?;
+            let value = self.coerce_value_to_type(value, &ty, location)?;
+            self.declare_local(&param.name, &ty, value, location)?;
         }
 
         let saved_control_flow = self.control_flow.clone();
@@ -406,11 +498,7 @@ impl Interpreter {
         let return_type = &func_def.return_type;
         let return_val = match self.return_value.take() {
             Some(value) => value,
-            None if return_type.base == BaseType::Void
-                && !return_type.is_pointer() =>
-            {
-                Value::Uninitialized
-            }
+            None if return_type.is_void() => Value::Uninitialized,
             // Falling off the end of a non-void function
             None => default_value(return_type, true, &self.struct_defs),
         };

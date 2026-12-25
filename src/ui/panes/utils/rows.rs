@@ -2,8 +2,8 @@
 //!
 //! A pane describes its content once as a function over [`Rows`]. The function
 //! runs twice per frame: first to count the rows, then to build the visible
-//! ones. [`Rows::repeat`] skips over array elements that are off screen, so a
-//! frame costs the same for 10 elements and for 10 million.
+//! ones. [`Rows::repeat`] skips over array elements that are off screen, and
+//! [`Rows::repeat_runs`] also gives a long run of equal elements a single row.
 
 use crate::ui::theme::DEFAULT_THEME;
 use ratatui::{
@@ -13,6 +13,9 @@ use ratatui::{
     Frame,
 };
 use std::ops::Range;
+
+/// Longest run of equal array elements that still gets a row for each one
+const MAX_EQUAL_ROWS: usize = 8;
 
 /// Scroll position of a pane.
 #[derive(Debug, Default)]
@@ -115,6 +118,56 @@ impl<'a> Rows<'a> {
         }
         self.next = start + count * size;
     }
+
+    /// Add `count` elements with `add(rows, indices)`, where a long run of
+    /// equal elements is added once. `is_same(i)` says if `i` and `i + 1` are
+    /// equal. `focus` is an element that must stay on its own.
+    /// `same_height` says that every element has the same number of rows.
+    pub fn repeat_runs(
+        &mut self,
+        count: usize,
+        focus: Option<usize>,
+        same_height: bool,
+        is_same: impl Fn(usize) -> bool,
+        mut add: impl FnMut(&mut Self, Range<usize>),
+    ) {
+        let is_joined = |i: usize| {
+            i + 1 < count
+                && focus != Some(i)
+                && focus != Some(i + 1)
+                && is_same(i)
+        };
+
+        // Each run, after the elements before it that get their own rows
+        let (mut single, mut start) = (0, 0);
+        let mut runs = Vec::new();
+        while start < count {
+            let mut end = start + 1;
+            while is_joined(end - 1) {
+                end += 1;
+            }
+            if end - start > MAX_EQUAL_ROWS {
+                runs.push((single..start, start..end));
+                single = end;
+            }
+            start = end;
+        }
+        runs.push((single..count, count..count));
+        for (before, run) in runs {
+            let first = before.start;
+            if same_height {
+                let focus = focus.and_then(|i| i.checked_sub(first));
+                self.repeat(before.len(), focus, |rows, i| {
+                    add(rows, first + i..first + i + 1);
+                });
+            } else {
+                before.for_each(|i| add(self, i..i + 1));
+            }
+            if !run.is_empty() {
+                add(self, run);
+            }
+        }
+    }
 }
 
 /// Draw a bordered, scrollable pane whose rows are added by `content`.
@@ -189,6 +242,42 @@ mod tests {
         assert_eq!(build(4..7, 2).0, ["1b"]);
         assert_eq!(build(0..0, huge), (Vec::new(), 2 * huge + 1));
         assert_eq!(build(0..9, 0), (vec!["header".to_string()], 1));
+    }
+
+    #[test]
+    fn long_runs_of_equal_elements_are_added_once() {
+        let build = |values: &[i32], focus, same_height| {
+            let mut ranges = Vec::new();
+            Rows::new(0..100).repeat_runs(
+                values.len(),
+                focus,
+                same_height,
+                |i| values[i] == values[i + 1],
+                |rows, range| {
+                    rows.push(|| {
+                        ranges.push(range.clone());
+                        ""
+                    });
+                },
+            );
+            ranges
+        };
+        let mut values = vec![5, 6];
+        values.extend([0; 20]);
+        values.push(7);
+        for same_height in [true, false] {
+            assert_eq!(
+                build(&values, None, same_height),
+                [0..1, 1..2, 2..22, 22..23]
+            );
+            // The element of an error is not hidden in a run
+            assert_eq!(
+                build(&values, Some(3), same_height),
+                [0..1, 1..2, 2..3, 3..4, 4..22, 22..23]
+            );
+            assert_eq!(build(&[0; 8], None, same_height).len(), 8);
+            assert_eq!(build(&[], None, same_height), []);
+        }
     }
 
     #[test]

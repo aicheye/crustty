@@ -19,7 +19,8 @@
 //! All parsing methods are implemented as `pub(crate)` methods on the [`Parser`] struct.
 
 use crate::parser::ast::*;
-use crate::parser::lexer::Token;
+use crate::parser::const_eval;
+use crate::parser::lexer::{Specifier, Token};
 use crate::parser::parse::{ParseError, Parser};
 use crate::parser::symbols::Symbol;
 
@@ -405,22 +406,26 @@ impl Parser {
         &mut self,
     ) -> Result<AstNode, ParseError> {
         let start = self.current_location();
+        let nothing = AstNode::Block {
+            statements: Vec::new(),
+            location: start,
+        };
         let base = self.parse_base_type()?;
+        let storage = self.storage;
         // `struct Name { ... };` or `enum { ... };` without a variable
         if self.match_token(&Token::Semicolon(start)) {
-            return Ok(AstNode::Block {
-                statements: Vec::new(),
-                location: start,
-            });
+            return Ok(nothing);
         }
         let (var_type, name) = self.parse_declarator(&base)?;
         let location = self.previous_name_location;
-        let mut decls = self.parse_declarators_rest(&base, var_type, name)?;
+        let mut decls =
+            self.parse_declarators_rest(&base, var_type, name, storage)?;
 
-        Ok(if decls.len() == 1 {
-            decls.remove(0)
-        } else {
-            AstNode::Declarations { decls, location }
+        Ok(match decls.len() {
+            // A prototype, or `static` variables, which exist from the start
+            0 => nothing,
+            1 => decls.remove(0),
+            _ => AstNode::Declarations { decls, location },
         })
     }
 
@@ -430,22 +435,43 @@ impl Parser {
         base: &Type,
         mut var_type: Type,
         mut name: String,
+        storage: Option<Specifier>,
     ) -> Result<Vec<AstNode>, ParseError> {
         let mut decls = Vec::new();
         loop {
             let location = self.previous_name_location;
-            self.declare(&name, Symbol::Variable, location)?;
+            let sizes = std::mem::take(&mut self.sizes);
+            let is_static_local =
+                self.function.is_some() && storage == Some(Specifier::Static);
+            // A function or variable that is defined somewhere else
+            let is_defined = !var_type.is_function()
+                && (storage != Some(Specifier::Extern)
+                    || self.check(&Token::Eq(location)));
+
+            if is_static_local {
+                name = self.declare_static_local(name, location)?;
+            } else if self.function.is_none() {
+                name = self.declare_global(name, storage, location)?;
+            } else {
+                self.declare(&name, Symbol::Variable, location)?;
+            }
             let init = if self.match_token(&Token::Eq(location)) {
                 Some(Box::new(self.parse_initializer()?))
             } else {
                 None
             };
-            decls.push(AstNode::VarDecl {
+            let decl = AstNode::VarDecl {
                 name,
                 var_type,
                 init,
+                sizes,
                 location,
-            });
+            };
+            if is_static_local {
+                self.static_locals.push(decl);
+            } else if is_defined {
+                decls.push(decl);
+            }
 
             if !self.match_token(&Token::Comma(location)) {
                 break;
@@ -457,8 +483,25 @@ impl Parser {
         Ok(decls)
     }
 
+    /// Declare a `static` variable of a function. It is stored as a global
+    /// variable, such as `count@next_id`. Returns that name.
+    fn declare_static_local(
+        &mut self,
+        name: String,
+        location: SourceLocation,
+    ) -> Result<String, ParseError> {
+        let function = self.function.as_deref().unwrap_or_default();
+        let unit = self.unit.as_deref().unwrap_or_default();
+        let unique = format!(
+            "{name}{QUALIFIER}{function}{QUALIFIER}{unit}{}",
+            location.line
+        );
+        self.declare(&name, Symbol::Static(unique.clone()), location)?;
+        Ok(unique)
+    }
+
     /// Parse initializer: `expr` or `{init, init, ...}`
-    fn parse_initializer(&mut self) -> Result<AstNode, ParseError> {
+    pub(crate) fn parse_initializer(&mut self) -> Result<AstNode, ParseError> {
         let location = self.current_location();
         if !self.match_token(&Token::LBrace(location)) {
             return self.parse_assignment();
@@ -466,13 +509,52 @@ impl Parser {
 
         let mut items = Vec::new();
         while !self.check(&Token::RBrace(location)) {
-            items.push(self.parse_initializer()?);
+            items.push(self.parse_initializer_item()?);
             if !self.match_token(&Token::Comma(location)) {
                 break;
             }
         }
         self.expect_rbrace("after initializer list")?;
         Ok(AstNode::InitList { items, location })
+    }
+
+    /// Parse one item of a brace initializer: `init`, `.field = init`, or
+    /// `[index] = init`
+    fn parse_initializer_item(&mut self) -> Result<AstNode, ParseError> {
+        let location = self.current_location();
+        let designator = if self.match_token(&Token::Dot(location)) {
+            Designator::Field(self.expect_identifier()?)
+        } else if self.match_token(&Token::LBracket(location)) {
+            let index = self.parse_ternary()?;
+            self.expect_token(
+                &Token::RBracket(self.current_location()),
+                "Expected ']' after index",
+            )?;
+            let index = const_eval(&index).and_then(|n| n.try_into().ok());
+            Designator::Index(index.ok_or_else(|| ParseError {
+                message: "Index must be a constant integer".to_string(),
+                location,
+            })?)
+        } else {
+            return self.parse_initializer();
+        };
+
+        let next = self.current_location();
+        let value = if self.match_token(&Token::Eq(next)) {
+            self.parse_initializer()?
+        } else if matches!(self.peek(), Token::Dot(_) | Token::LBracket(_)) {
+            self.parse_initializer_item()? // `.pos.x = 1`
+        } else {
+            return Err(ParseError {
+                message: format!("Expected '=', found {}", self.peek()),
+                location: next,
+            });
+        };
+        Ok(AstNode::Designated {
+            designator,
+            value: Box::new(value),
+            location,
+        })
     }
 
     /// Parse statement or block (for if/while/for bodies)

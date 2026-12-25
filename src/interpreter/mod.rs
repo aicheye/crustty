@@ -11,6 +11,8 @@
 //! - `initializers`: Variable initializers, including brace lists
 //! - [`builtins`]: Built-in function implementations (printf, malloc, strlen, ...)
 //! - [`ops::place`]: Resolving, reading, and writing memory
+//! - `format`, `input`: `printf` formats, and reading input for `scanf`
+//! - `random`: `rand`
 //! - `encoding`: Conversion between values and bytes
 //! - [`type_system`]: Type inference for expressions and type compatibility
 //! - [`errors`]: Comprehensive runtime error types
@@ -48,7 +50,7 @@
 //!
 //! - **Stack**: Automatic memory for local variables, function parameters, and return addresses
 //! - **Heap**: Dynamic memory allocated via `malloc()` and freed via `free()`
-//! - **Address Space**: Stack grows up from `0x0000_0004`, heap grows up from `0x7fff_0000`
+//! - **Address Space**: Stack grows up from `0x0000_0004`, functions from `0x7000_0000`, heap from `0x7fff_0000`
 //!
 //! # Time-Travel Debugging
 //!
@@ -59,14 +61,17 @@
 
 pub mod builtins;
 pub mod constants;
-mod encoding;
+pub(crate) mod encoding;
 pub mod engine;
 pub mod errors;
 pub mod expressions;
 mod format;
 mod initializers;
+mod input;
 pub mod jumps;
 pub mod loops;
 pub mod ops;
+mod prototypes;
+mod random;
 pub mod statements;
 pub mod type_system;

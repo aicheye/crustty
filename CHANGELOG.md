@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- All of the C in CS 137 and CS 136:
+  - Types: `short`, `long`, `long long`, `unsigned`, `float`, `double`, `bool`,
+    `size_t`, and function pointers
+  - Arrays with a size known only at run time, and at the end of a struct
+  - `static`, `extern`, `{.x = 1}`, `{[3] = 1}`, and `(struct point){1, 2}`
+  - `#if`, `#ifdef`, and the like
+  - `assert`, `realloc`, `qsort`, `rand`, `math.h`, `ctype.h`, and more of
+    `stdio.h`, `stdlib.h`, and `string.h`
+- Programs of several files: `crustty a.c b.c`, or `crustty main.c` if it
+  includes the headers of the others
+- `Ctrl+D` ends the input
+
+### Changed
+
+- Long runs of equal array elements share one line in the call stack and heap
+- `scanf` reads one character at a time, as in C: `%c` after a number reads the
+  end of the line, and `" %c"` skips it
+- Structs have the same padding as with gcc, so `sizeof` gives the same result
+- `sizeof` and `strlen` give a `size_t`, and `'a' + 1L` is a `long`
+- `printf` stops with an error if a value does not match its `%`
+- `int *const p` cannot be changed
+- For users of the Rust library: `Value`, `BaseType`, and `AstNode` have new
+  variants, and `Program` and `Type` have new fields
+
+### Fixed
+
+- `putchar` and `%c` print characters such as `é` byte by byte, as in C
+- The line of a parse error is highlighted
+
 ## 2.0.1
 
 ### Changed

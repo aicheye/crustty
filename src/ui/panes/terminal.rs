@@ -71,6 +71,9 @@ pub fn render_terminal_pane(
                     TerminalLineKind::Output => {
                         Style::default().fg(DEFAULT_THEME.fg)
                     }
+                    TerminalLineKind::Error => {
+                        Style::default().fg(DEFAULT_THEME.error)
+                    }
                     TerminalLineKind::Input => Style::default()
                         .fg(DEFAULT_THEME.secondary)
                         .add_modifier(Modifier::ITALIC),

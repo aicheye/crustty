@@ -5,13 +5,14 @@
 //! nested accesses like `a[i].p->q` need no special cases.
 
 use crate::interpreter::constants::HEAP_ADDRESS_START;
-use crate::interpreter::encoding::{decode, encode, locate};
+use crate::interpreter::encoding::{decode, encode, locate, locate_mut};
 use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
 use crate::memory::stack::{InitState, LocalVar};
-use crate::memory::{sizeof_type, value::Value};
+use crate::memory::{field_offsets, sizeof_type, value::Value};
 use crate::parser::ast::{
-    struct_label, AstNode, BaseType, BinOp, SourceLocation, Type, UnOp,
+    display_name, struct_label, AstNode, BaseType, BinOp, SourceLocation, Type,
+    UnOp, QUALIFIER,
 };
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ pub(crate) struct Place {
 /// Short source-like text for an lvalue, used in error messages.
 pub(crate) fn describe(expr: &AstNode) -> String {
     match expr {
-        AstNode::Variable(name, _) => name.clone(),
+        AstNode::Variable(name, _) => display_name(name).to_string(),
         AstNode::IntLiteral(n, _) => n.to_string(),
         AstNode::ArrayAccess { array, index, .. } => {
             format!("{}[{}]", describe(array), describe(index))
@@ -54,6 +55,10 @@ pub(crate) fn is_lvalue(expr: &AstNode) -> bool {
             op: UnOp::Deref, ..
         } => true,
         AstNode::MemberAccess { object, .. } => is_lvalue(object),
+        // An array is used through its address
+        AstNode::CompoundLiteral { target_type, .. } => {
+            !target_type.array_dims.is_empty()
+        }
         _ => false,
     }
 }
@@ -67,11 +72,39 @@ impl Interpreter {
     ) -> Result<Place, RuntimeError> {
         match expr {
             AstNode::Variable(name, location) => {
-                let var = self.lookup_var(name, *location)?;
-                Ok(Place {
-                    addr: var.address,
-                    ty: var.var_type.clone(),
-                })
+                if let Some(var) = self.find_var(name) {
+                    return Ok(Place {
+                        addr: var.address,
+                        ty: var.var_type.clone(),
+                    });
+                }
+                match self.function_type(name) {
+                    Some(ty) => Ok(Place {
+                        addr: self.function_address(name),
+                        ty,
+                    }),
+                    None => Err(RuntimeError::UndefinedVariable {
+                        name: display_name(name).to_string(),
+                        location: *location,
+                    }),
+                }
+            }
+
+            // Stored like a variable without a name
+            AstNode::CompoundLiteral {
+                target_type,
+                init,
+                location,
+            } => {
+                let (value, ty) =
+                    self.evaluate_initializer(init, target_type, *location)?;
+                let name = format!(
+                    "literal{QUALIFIER}{}:{}",
+                    location.line, location.column
+                );
+                let addr = self.next_stack_address;
+                self.declare_local(&name, &ty, value, *location)?;
+                Ok(Place { addr, ty })
             }
 
             AstNode::ArrayAccess {
@@ -139,19 +172,29 @@ impl Interpreter {
         let array_type = self.infer_expr_type(array)?;
         let (base, ty) = self.evaluate_pointer(array, location)?;
         let index_value = self.evaluate_expr(index)?;
-        let index = self.coerce_to_int(&index_value).ok_or_else(|| {
-            RuntimeError::TypeError {
-                expected: "int".to_string(),
-                got: format!("{:?}", index_value),
-                location,
-            }
-        })? as i64;
+        let index =
+            index_value
+                .as_integer()
+                .ok_or_else(|| RuntimeError::TypeError {
+                    expected: "int".to_string(),
+                    got: Self::value_type_name(&index_value),
+                    location,
+                })? as i64;
 
         let elem_size = sizeof_type(&ty, &self.struct_defs) as i64;
-        let target = base as i64 + index * elem_size;
+        let target = (base as i64).wrapping_add(index.wrapping_mul(elem_size));
 
         let mut memory = None;
         let (first, len) = match array_type.array_dims.first() {
+            // A flexible array member goes on to the end of its block
+            Some(Some(0)) => match self.object_bounds(base) {
+                Some((start, size)) if elem_size > 0 => {
+                    let end = start + size as u64;
+                    memory = Some(base..end);
+                    (index, (end - base) as i64 / elem_size)
+                }
+                _ => (index, 0),
+            },
             Some(Some(len)) => {
                 let size = *len as u64 * elem_size as u64;
                 memory = Some(base..base + size);
@@ -191,8 +234,8 @@ impl Interpreter {
         location: SourceLocation,
     ) -> Result<Place, RuntimeError> {
         let (offset, mut ty) = self.field_info(&object.ty, member, location)?;
-        if ty.pointer_depth == 0 {
-            ty.is_const |= object.ty.is_const;
+        if object.ty.is_const {
+            ty.make_read_only();
         }
         Ok(Place {
             addr: object.addr + offset as u64,
@@ -224,12 +267,10 @@ impl Interpreter {
             }
         })?;
 
-        let mut offset = 0;
-        for field in &def.fields {
-            if field.name == member {
-                return Ok((offset, field.field_type.clone()));
-            }
-            offset += sizeof_type(&field.field_type, &self.struct_defs);
+        if let Some((field, offset)) = field_offsets(def, &self.struct_defs)
+            .find(|(field, _)| field.name == member)
+        {
+            return Ok((offset, field.field_type.clone()));
         }
         Err(RuntimeError::MissingStructField {
             struct_name: struct_label(name),
@@ -273,7 +314,7 @@ impl Interpreter {
             Value::Pointer(addr) => Ok((addr, pointee)),
             other => Err(RuntimeError::TypeError {
                 expected: "pointer".to_string(),
-                got: format!("{:?}", other),
+                got: Self::value_type_name(&other),
                 location,
             }),
         }
@@ -297,7 +338,7 @@ impl Interpreter {
         expr: &AstNode,
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
-        if place.ty.is_array() {
+        if place.ty.is_array() || place.ty.is_function() {
             return Ok(Value::Pointer(place.addr));
         }
         match self.load(place, location)? {
@@ -325,7 +366,7 @@ impl Interpreter {
                 location,
             });
         }
-        if place.ty.is_array() {
+        if place.ty.is_array() || place.ty.is_function() {
             return Err(RuntimeError::TypeError {
                 expected: "assignable value".to_string(),
                 got: place.ty.to_string(),
@@ -344,6 +385,17 @@ impl Interpreter {
         place: &Place,
         location: SourceLocation,
     ) -> Result<Value, RuntimeError> {
+        if place.addr < HEAP_ADDRESS_START {
+            // Without this, reading one element would copy the whole array
+            let (base, var) = self.stack_var(place.addr, location)?;
+            let offset = (place.addr - base) as usize;
+            let defs = &self.struct_defs;
+            let part =
+                locate(&var.value, &var.var_type, offset, &place.ty, defs);
+            if let Some(value) = part {
+                return Ok(value.clone());
+            }
+        }
         let size = sizeof_type(&place.ty, &self.struct_defs);
         let bytes = self.read_bytes(place.addr, size, location)?;
         Ok(decode(&bytes, &place.ty, &self.struct_defs))
@@ -362,9 +414,13 @@ impl Interpreter {
             let defs = Arc::clone(&self.struct_defs);
             let (base, var) = self.stack_var_mut(place.addr, location)?;
             let offset = (place.addr - base) as usize;
-            if let Some(slot) =
-                locate(&mut var.value, &var.var_type, offset, &place.ty, &defs)
-            {
+            if let Some(slot) = locate_mut(
+                &mut var.value,
+                &var.var_type,
+                offset,
+                &place.ty,
+                &defs,
+            ) {
                 *slot = value;
                 var.init_state = InitState::of(&var.value);
                 return Ok(());

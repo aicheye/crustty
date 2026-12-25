@@ -2,7 +2,7 @@
 
 use crate::interpreter::engine::Interpreter;
 use crate::interpreter::errors::RuntimeError;
-use crate::parser::ast::SourceLocation;
+use crate::parser::ast::{find_line, SourceFile, SourceLocation};
 use crate::snapshot::{TerminalLine, TerminalLineKind};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -114,6 +114,9 @@ pub struct App {
     /// The source code being executed
     pub source_code: String,
 
+    /// The files in `source_code`. Empty if it is not from files.
+    pub files: Vec<SourceFile>,
+
     /// Currently focused pane
     pub focused_pane: FocusedPane,
 
@@ -160,6 +163,7 @@ impl App {
     /// Create a new app with the given interpreter and source code
     pub fn new(interpreter: Interpreter, source_code: String) -> Self {
         App {
+            files: interpreter.files().to_vec(),
             interpreter,
             source_code,
             focused_pane: FocusedPane::Source,
@@ -360,12 +364,26 @@ impl App {
             (left_rows[1], None)
         };
 
+        let current_line = match &self.error_state {
+            Some(ErrorState::ParseError { location, .. }) => location.line,
+            _ => self.interpreter.current_location().line,
+        };
+        let (file, line_in_file) = find_line(&self.files, current_line);
+        let shown = self.files.iter().find(|f| f.name == file);
+        let lines: Vec<&str> = self
+            .source_code
+            .lines()
+            .skip(current_line - line_in_file)
+            .take(shown.map_or(usize::MAX, |file| file.lines))
+            .collect();
+
         super::panes::render_source_pane(
             frame,
             left_rows[0],
             super::panes::SourceRenderData {
-                source_code: &self.source_code,
-                current_line: self.interpreter.current_location().line,
+                file: (self.files.len() > 1).then_some(file),
+                lines: &lines,
+                current_line: line_in_file,
                 is_error: self.error_state.as_ref().is_some(),
                 is_scanf: self.is_in_scanf_input_mode(),
                 is_focused: self.focused_pane == FocusedPane::Source,
@@ -402,6 +420,7 @@ impl App {
                     active_count: active_input_count,
                     is_focused: self.focused_pane == FocusedPane::Input,
                     source_code: &self.source_code,
+                    files: &self.files,
                     scroll_state: &mut self.input_scroll,
                 },
             );
@@ -424,6 +443,7 @@ impl App {
             super::panes::StackRenderData {
                 stack: self.interpreter.stack(),
                 struct_defs: self.interpreter.struct_defs(),
+                functions: self.interpreter.pointed_functions(),
                 source_code: &self.source_code,
                 return_value: self.interpreter.return_value(),
                 function_defs: self.interpreter.function_defs(),
@@ -441,6 +461,7 @@ impl App {
                 previous: self.interpreter.previous_heap(),
                 pointer_types: self.interpreter.pointer_types(),
                 struct_defs: self.interpreter.struct_defs(),
+                functions: self.interpreter.pointed_functions(),
                 error_memory,
                 is_focused: self.focused_pane == FocusedPane::Heap,
                 scroll_state: &mut self.heap_scroll,
@@ -473,7 +494,19 @@ impl App {
 
         // ── scanf input mode ──────────────────────────────────────────────────
         if self.is_in_scanf_input_mode() {
+            let is_control = key.modifiers.contains(KeyModifiers::CONTROL);
+            let is_end = is_control && key.code == KeyCode::Char('d');
             match key.code {
+                // Ctrl-D ends the input, after what was typed so far
+                KeyCode::Char('d') if is_end => {
+                    let input = std::mem::take(&mut self.scanf_input_buffer);
+                    self.original_stdin_input.push_str(&input);
+                    self.interpreter.provide_end_of_input(input);
+                    self.sync_input_lines();
+                    self.terminal_scroll.offset = usize::MAX;
+                    self.status_message = "Input ended".to_string();
+                    return;
+                }
                 KeyCode::Enter => {
                     let input = std::mem::take(&mut self.scanf_input_buffer);
                     if !input.is_empty() {

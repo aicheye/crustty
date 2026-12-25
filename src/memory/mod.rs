@@ -1,17 +1,18 @@
 //! Memory model for the C interpreter
 //!
 //! This module provides the core memory abstractions:
-//! - [`value`]: Runtime value representation (Int, Char, Pointer, Struct, Array)
+//! - [`value`]: Runtime value representation (numbers, pointers, structs, arrays)
 //! - [`stack`]: Call stack with frames and local variables
 //! - [`heap`]: Heap allocation with malloc/free and tombstone tracking
 //!
 //! # Type Sizes
 //!
-//! Unlike real C, this interpreter uses fixed, platform-independent sizes:
-//! - `int`: 4 bytes
-//! - `char`: 1 byte
-//! - `pointer`: 8 bytes (regardless of pointee type)
-//! - `struct`: sum of field sizes (no padding or alignment)
+//! Sizes are those of gcc on 64-bit Linux, on every platform:
+//! - `bool`, `char`: 1 byte
+//! - `short`: 2 bytes
+//! - `int`, `float`: 4 bytes
+//! - `long`, `long long`, `double`, pointers: 8 bytes
+//! - `struct`: its fields, each aligned to its own size, with padding between
 //!
 //! # Pointer Arithmetic
 //!
@@ -27,7 +28,7 @@ pub mod heap;
 pub mod stack;
 pub mod value;
 
-use crate::parser::ast::{BaseType, StructDef, Type};
+use crate::parser::ast::{BaseType, Field, StructDef, Type};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use value::Address;
@@ -37,32 +38,69 @@ pub fn sizeof_type<S: BuildHasher>(
     t: &Type,
     struct_defs: &HashMap<String, StructDef, S>,
 ) -> usize {
+    size_and_align(t, struct_defs).0
+}
+
+/// The size of a type, and the number its address must be a multiple of. Both
+/// come from one pass, so that nested structs take linear time.
+fn size_and_align<S: BuildHasher>(
+    t: &Type,
+    struct_defs: &HashMap<String, StructDef, S>,
+) -> (usize, usize) {
     if t.is_pointer() {
-        return 8;
+        return (8, 8);
     }
 
-    let base_size = match &t.base {
-        _ if t.pointer_depth > 0 => 8, // array of pointers
-        BaseType::Int => 4,
-        BaseType::Char => 1,
-        BaseType::Void => 0, // sizeof(void) is technically undefined, but we use 0
+    let (base_size, align) = match &t.base {
+        _ if t.pointer_depth > 0 => (8, 8), // array of pointers
         BaseType::Struct(name) => match struct_defs.get(name) {
-            // Sum of all field sizes (no padding)
-            Some(def) => def
-                .fields
-                .iter()
-                .map(|f| sizeof_type(&f.field_type, struct_defs))
-                .fold(0, usize::saturating_add),
+            Some(def) => {
+                let (end, align) = place_fields(def, struct_defs)
+                    .last()
+                    .map_or((0, 1), |(_, _, end, align)| (end, align));
+                let size = end.checked_next_multiple_of(align);
+                (size.unwrap_or(usize::MAX), align)
+            }
             // Unknown struct: fall back to size 0 instead of panicking, so
             // rendering code can never crash on a malformed type. Execution
             // paths validate types up front (`Interpreter::ensure_type_complete`).
-            None => 0,
+            None => (0, 1),
+        },
+        // sizeof(void) is undefined, but 0 here
+        base => match base.number_size() {
+            Some(size) => (size, size),
+            None => (0, 1),
         },
     };
 
-    t.array_dims
+    let size = t
+        .array_dims
         .iter()
-        .fold(base_size, |size, dim| size.saturating_mul(dim.unwrap_or(0)))
+        .fold(base_size, |size, dim| size.saturating_mul(dim.unwrap_or(0)));
+    (size, align)
+}
+
+/// Each field with its offset, its end, and the largest alignment so far
+fn place_fields<'a, S: BuildHasher>(
+    def: &'a StructDef,
+    struct_defs: &'a HashMap<String, StructDef, S>,
+) -> impl Iterator<Item = (&'a Field, usize, usize, usize)> + 'a {
+    let (mut end, mut largest) = (0usize, 1);
+    def.fields.iter().map(move |field| {
+        let (size, align) = size_and_align(&field.field_type, struct_defs);
+        let offset = end.checked_next_multiple_of(align).unwrap_or(usize::MAX);
+        end = offset.saturating_add(size);
+        largest = align.max(largest);
+        (field, offset, end, largest)
+    })
+}
+
+/// Each field of a struct with its offset in bytes
+pub fn field_offsets<'a, S: BuildHasher>(
+    def: &'a StructDef,
+    struct_defs: &'a HashMap<String, StructDef, S>,
+) -> impl Iterator<Item = (&'a Field, usize)> + 'a {
+    place_fields(def, struct_defs).map(|(field, offset, ..)| (field, offset))
 }
 
 /// Perform pointer arithmetic: addr + offset (scaled by pointee size)

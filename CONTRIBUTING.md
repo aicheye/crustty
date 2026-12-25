@@ -73,11 +73,13 @@ source → lexer → parser → interpreter → snapshots → screen
 |---|---|
 | which C is accepted | `src/parser/` |
 | macros | `src/parser/macros.rs` |
+| programs of several files | `src/parser/project.rs` |
+| constants and types of the library, such as `INT_MAX` | `src/parser/symbols.rs` |
 | what a statement or expression does | `src/interpreter/statements.rs`, `src/interpreter/expressions.rs` |
 | operators, and reading or writing variables | `src/interpreter/ops/` |
 | type checks | `src/interpreter/type_system.rs` |
 | built-in functions | `src/interpreter/builtins.rs` |
-| `printf` and `scanf` formats | `src/interpreter/format.rs` |
+| `printf` and `scanf` formats | `src/interpreter/format.rs`, `src/interpreter/input.rs` |
 | error messages | `src/interpreter/errors.rs` |
 | the stack and heap | `src/memory/` |
 | stepping and history | `src/interpreter/engine.rs`, `src/snapshot/mod.rs` |
@@ -89,10 +91,10 @@ source → lexer → parser → interpreter → snapshots → screen
 
 ### A built-in function
 
-1. Write `builtin_<name>` in `src/interpreter/builtins.rs`.
-2. Call it from `call_builtin` in the same file.
-3. Add it to the comment at the top of the file.
-4. Add it to the [guide](docs/guide.md#supported-c).
+1. Add its prototype to `src/interpreter/prototypes.rs`. Arguments are checked
+   and converted to these types.
+2. Add it to `run_builtin` in `src/interpreter/builtins.rs`.
+3. Add it to the [guide](docs/guide.md#supported-c).
 
 ### A language feature
 

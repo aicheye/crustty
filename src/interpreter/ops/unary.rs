@@ -16,16 +16,31 @@ impl Interpreter {
     ) -> Result<Value, RuntimeError> {
         match op {
             UnOp::Neg => {
-                let n = self.evaluate_int(operand, location)?;
-                n.checked_neg().map(Value::Int).ok_or_else(|| {
-                    RuntimeError::IntegerOverflow {
+                let value = self.evaluate_expr(operand)?;
+                match value {
+                    Value::Float(x) => return Ok(Value::Float(-x)),
+                    Value::Double(x) => return Ok(Value::Double(-x)),
+                    _ => {}
+                }
+                let (n, ty) = Self::promoted_integer(&value, location)?;
+                let result = Value::from_integer(-n, &ty);
+                match result {
+                    Some(result)
+                        if ty.is_unsigned()
+                            || result.as_integer() == Some(-n) =>
+                    {
+                        Ok(result)
+                    }
+                    _ => Err(RuntimeError::IntegerOverflow {
                         operation: format!("-({})", n),
                         location,
-                    }
-                })
+                    }),
+                }
             }
             UnOp::BitNot => {
-                Ok(Value::Int(!self.evaluate_int(operand, location)?))
+                let value = self.evaluate_expr(operand)?;
+                let (n, ty) = Self::promoted_integer(&value, location)?;
+                Ok(Value::from_integer(!n, &ty).unwrap_or_default())
             }
             UnOp::Not => {
                 let val = self.evaluate_expr(operand)?;
@@ -40,17 +55,17 @@ impl Interpreter {
         }
     }
 
-    /// Evaluate an expression that must produce an `int` or `char`.
-    pub(crate) fn evaluate_int(
-        &mut self,
-        expr: &AstNode,
+    /// An integer after promotion to at least `int`, and its type.
+    fn promoted_integer(
+        value: &Value,
         location: SourceLocation,
-    ) -> Result<i32, RuntimeError> {
-        let val = self.evaluate_expr(expr)?;
-        self.coerce_to_int(&val)
+    ) -> Result<(i128, BaseType), RuntimeError> {
+        value
+            .as_integer()
+            .zip(value.number_type().map(|ty| ty.promoted()))
             .ok_or_else(|| RuntimeError::TypeError {
                 expected: "int".to_string(),
-                got: format!("{:?}", val),
+                got: Self::value_type_name(value),
                 location,
             })
     }
@@ -95,6 +110,7 @@ impl Interpreter {
                 index,
                 location,
             } => self.resolve_index(array, index, true, *location)?,
+            AstNode::CompoundLiteral { .. } => self.resolve_place(operand)?,
             _ if is_lvalue(operand) => self.resolve_place(operand)?,
             _ => {
                 return Err(RuntimeError::UnsupportedOperation {

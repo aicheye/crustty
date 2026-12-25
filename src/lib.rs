@@ -23,12 +23,12 @@
 //!
 //! ## Supported C subset
 //!
-//! Types: `int`, `char`, `void`, structs, enums, typedefs, pointers, fixed-size
-//! arrays.
+//! Types: all number types except `long double`, `void`, structs, enums,
+//! typedefs, pointers, function pointers, and arrays.
 //! Control flow: `if/else`, `while`, `for`, `do-while`, `switch/case`,
 //! `break`, `continue`, `goto`, `return`.
-//! Built-ins: `printf`, `scanf`, `malloc`, `free`, `sizeof`, and common string
-//! functions; see [`interpreter::builtins`].
+//! Built-ins: most of `stdio.h`, `stdlib.h`, `string.h`, `math.h`, and
+//! `ctype.h`; see [`interpreter::builtins`].
 
 pub mod interpreter;
 pub mod memory;
